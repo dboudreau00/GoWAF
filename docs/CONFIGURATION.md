@@ -1,0 +1,43 @@
+# Configuration
+
+One JSON file. [config.example.json](../config.example.json) lists every setting with its
+default or a sensible value. Unknown keys are refused, so a typo does not go unnoticed.
+
+Changes apply on `SIGHUP`. `listen` (except `trustedProxies`), `tls`, `logging` (except
+`redactParams`), `panel.enabled` and `timeouts` (except `readBodyMs`) are read at startup only.
+
+| Section | Setting | |
+|---|---|---|
+| `listen` | `http`, `https` | Addresses for traffic. Empty turns one off. |
+| | `panel` | Address of the console. Keep it on loopback. |
+| | `trustedProxies` | Addresses or CIDRs whose `X-Forwarded-For` is believed. |
+| `tls` | `mode` | `off`, `manual` or `acme`. |
+| | `certFile`, `keyFile` | For `manual`. Re-read on reload. |
+| | `redirectHttp` | Answer plain HTTP with a redirect. |
+| | `acmeEmail`, `acmeStaging`, `acmeCacheDir` | For `acme`. |
+| | `acmeDirectory` | Another ACME CA, such as a private one. |
+| `timeouts` | `readHeaderMs`, `readBodyMs`, `idleMs`, `upstreamHeaderMs` | |
+| `upstreams[]` | `host` | The name clients use, without a port. |
+| | `target` or `targets` | One backend, or several for round robin. |
+| | `waf` | `block`, `detect` or `off`. Empty follows `waf.mode`. |
+| | `bypass` | Skip the WAF for this host. |
+| `admission` | `maxConcurrent`, `queueSize`, `queueTimeoutMs` | |
+| `breaker` | `enabled`, `windowSize`, `errorThreshold`, `minRequests`, `cooldownMs` | |
+| `waf` | `mode` | `block`, `detect` or `off`. |
+| | `paranoiaLevel`, `anomalyThreshold`, `outboundAnomalyThreshold` | See [TUNING.md](TUNING.md). |
+| | `allowedMethods` | Empty means the CRS default: GET, HEAD, POST, OPTIONS. |
+| | `inspectBody` | Inspect request bodies. |
+| | `maxBodyBytes` | Largest body, uploaded files included. |
+| | `maxTextBytes` | Largest amount of text, uploaded files not included. |
+| | `bodyLimitAction` | `reject` with a 413, or `partial`: inspect up to the limit and forward everything. |
+| | `inspectResponse`, `inspectResponseBody`, `maxResponseBodyBytes` | |
+| | `exclusionsPath`, `customRulesPath` | Rule files loaded before and after the CRS. |
+| | `failOpen` | Forward uninspected when the engine itself fails. |
+| | `autoBypassOnPanics` | Open the bridge after this many engine panics. 0 is never. |
+| `logging` | `sink` | `disk`, `s3`, `both`, `stdout` or `none`. |
+| | `diskPath`, `rotateMB`, `maxFiles` | |
+| | `flushIntervalMs`, `bufferSize` | When the buffer is full, records are dropped and counted. Traffic never waits. |
+| | `redactParams` | More query parameters whose values are not logged. |
+| | `s3` | `bucket`, `region`, `prefix`, `endpoint`, `accessKeyId`, `secretAccessKey`, `batchSize`, `flushIntervalMs`. Without a key, the AWS default credentials are used. |
+| `panel` | `enabled`, `user` | |
+| | `pass` | `env:NAME` or `file:/path`, at least 12 characters. The same form applies to `s3.secretAccessKey`. |
