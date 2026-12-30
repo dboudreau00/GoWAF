@@ -36,11 +36,13 @@ func main() {
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
+	if *showVersion {
+		fmt.Println("gowafyourself", version)
+		return
+	}
 	err := enterConfigDir(configPath)
 	switch {
-	case err != nil && !*showVersion:
-	case *showVersion:
-		fmt.Println("gowafyourself", version)
+	case err != nil:
 	case *checkOnly:
 		err = check(*configPath)
 	case *healthcheck:

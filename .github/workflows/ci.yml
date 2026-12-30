@@ -51,8 +51,8 @@ jobs:
           VERSION=ci ./build.sh release
           tar -xzf dist/gowafyourself-ci-linux-arm64.tar.gz
           cd gowafyourself-ci-linux-arm64
-          cp config.example.json config.json
           ./bin/gowafyourself -version
+          cp config.example.json config.json
           ./bin/gowafyourself -config config.json -check
           ./bin/gowafyourself -config config.json &
           sleep 3
