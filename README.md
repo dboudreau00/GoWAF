@@ -88,6 +88,12 @@ only from `trustedProxies`, and passwords in the config file are refused in favo
 that contributed and the reference the client was given, so a customer's report leads
 straight to the request.
 
+| Overview | Match log |
+|---|---|
+| ![Overview with every kind of outcome](docs/images/demo-overview.png) | ![Match log with search and filter](docs/images/demo-matches.png) |
+
+*These two show sample data. The other captures are of live traffic.*
+
 ![A blocked request with its rules. The attacker's HTML is shown as text](docs/images/match-detail.png)
 
 **Upstreams** manages routes and shows each backend's circuit. **Controls** changes the mode,
