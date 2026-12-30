@@ -1,31 +1,33 @@
 package logstore
 
 import (
-	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
-	"sync"
+	"slices"
+	"strings"
 	"time"
 )
 
-// diskSink appends events as newline-delimited JSON and rotates the file once
-// it exceeds rotateBytes (0 disables rotation).
+// diskSink appends events as JSON lines and rotates the file once it exceeds
+// rotateBytes (0 disables rotation), keeping the newest maxFiles rotated files.
 type diskSink struct {
-	mu          sync.Mutex
 	path        string
 	rotateBytes int64
-	f           *os.File
-	w           *bufio.Writer
+	maxFiles    int
+	f           *os.File // nil after a failed rotation, reopened on the next write
 	size        int64
+	buf         bytes.Buffer
 }
 
-func newDiskSink(path string, rotateMB int) (*diskSink, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, fmt.Errorf("logstore/disk: mkdir: %w", err)
+func newDiskSink(path string, rotateMB, maxFiles int) (*diskSink, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return nil, fmt.Errorf("logstore/disk: %w", err)
 	}
-	d := &diskSink{path: path, rotateBytes: int64(rotateMB) << 20}
+	d := &diskSink{path: path, rotateBytes: int64(rotateMB) << 20, maxFiles: maxFiles}
 	if err := d.open(); err != nil {
 		return nil, err
 	}
@@ -35,93 +37,115 @@ func newDiskSink(path string, rotateMB int) (*diskSink, error) {
 func (d *diskSink) open() error {
 	f, err := os.OpenFile(d.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return fmt.Errorf("logstore/disk: open: %w", err)
+		return fmt.Errorf("logstore/disk: %w", err)
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return err
+		return fmt.Errorf("logstore/disk: %w", err)
 	}
-	d.f = f
-	d.w = bufio.NewWriter(f)
-	d.size = info.Size()
+	d.f, d.size = f, info.Size()
 	return nil
-}
-
-func (d *diskSink) rotate() error {
-	if err := d.w.Flush(); err != nil {
-		return err
-	}
-	if err := d.f.Close(); err != nil {
-		return err
-	}
-	ts := time.Now().Format("20060102-150405")
-	if err := os.Rename(d.path, d.path+"."+ts); err != nil {
-		return err
-	}
-	return d.open()
 }
 
 func (d *diskSink) Write(evts []Event) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, e := range evts {
-		b, err := json.Marshal(e)
-		if err != nil {
-			continue // skip an unserializable event rather than fail the batch
-		}
-		b = append(b, '\n')
-		n, err := d.w.Write(b)
-		if err != nil {
+	if d.f == nil {
+		if err := d.open(); err != nil {
 			return err
 		}
-		d.size += int64(n)
-		if d.rotateBytes > 0 && d.size >= d.rotateBytes {
-			if err := d.rotate(); err != nil {
-				return err
-			}
+	}
+	d.buf.Reset()
+	if err := encodeLines(&d.buf, evts); err != nil {
+		return err
+	}
+	n, err := d.f.Write(d.buf.Bytes())
+	d.size += int64(n)
+	if err != nil {
+		return fmt.Errorf("logstore/disk: %w", err)
+	}
+	if d.rotateBytes > 0 && d.size >= d.rotateBytes {
+		// The events are already on disk, so a failed rotation loses nothing.
+		if err := d.rotate(); err != nil {
+			log.Printf("logstore/disk: rotate: %v", err)
 		}
-	}
-	return d.w.Flush()
-}
-
-func (d *diskSink) Close() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.w != nil {
-		_ = d.w.Flush()
-	}
-	if d.f != nil {
-		return d.f.Close()
 	}
 	return nil
 }
 
-// stdoutSink writes events as JSON lines to stdout (useful for container logging
-// or piping into a collector).
-type stdoutSink struct {
-	mu sync.Mutex
-	w  *bufio.Writer
+const rotatedStamp = "20060102-150405.000000000"
+
+func (d *diskSink) rotate() error {
+	err := d.f.Close()
+	d.f = nil
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(d.path, d.path+"."+time.Now().UTC().Format(rotatedStamp)); err != nil {
+		return err
+	}
+	if err := d.open(); err != nil {
+		return err
+	}
+	return d.prune()
 }
 
-func newStdoutSink() *stdoutSink {
-	return &stdoutSink{w: bufio.NewWriter(os.Stdout)}
-}
-
-func (s *stdoutSink) Write(evts []Event) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	enc := json.NewEncoder(s.w)
-	for _, e := range evts {
-		if err := enc.Encode(e); err != nil {
-			return err
+func (d *diskSink) prune() error {
+	if d.maxFiles <= 0 {
+		return nil
+	}
+	dir := filepath.Dir(d.path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var rotated []string
+	for _, e := range entries {
+		stamp, ok := strings.CutPrefix(e.Name(), filepath.Base(d.path)+".")
+		if !ok {
+			continue
+		}
+		if _, err := time.Parse(rotatedStamp, stamp); err == nil {
+			rotated = append(rotated, e.Name())
 		}
 	}
-	return s.w.Flush()
+	slices.Sort(rotated)
+	for len(rotated) > d.maxFiles {
+		if err := os.Remove(filepath.Join(dir, rotated[0])); err != nil {
+			return err
+		}
+		rotated = rotated[1:]
+	}
+	return nil
 }
 
-func (s *stdoutSink) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.w.Flush()
+func (d *diskSink) Close() error {
+	if d.f == nil {
+		return nil
+	}
+	return d.f.Close()
+}
+
+// stdoutSink writes events as JSON lines to stdout, for container logging.
+type stdoutSink struct{}
+
+func (stdoutSink) Write(evts []Event) error {
+	var buf bytes.Buffer
+	if err := encodeLines(&buf, evts); err != nil {
+		return err
+	}
+	_, err := os.Stdout.Write(buf.Bytes())
+	return err
+}
+
+func (stdoutSink) Close() error { return nil }
+
+func encodeLines(buf *bytes.Buffer, evts []Event) error {
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	for i := range evts {
+		if err := enc.Encode(&evts[i]); err != nil {
+			return fmt.Errorf("logstore: encode: %w", err)
+		}
+	}
+	return nil
 }

@@ -1,13 +1,19 @@
-// Package config defines the on-disk configuration schema for gowafyourself and a
-// thread-safe holder that supports atomic hot-reload (used by SIGHUP and by
-// the control panel when it mutates settings).
+// Package config defines the on-disk configuration schema and a thread-safe
+// holder that supports atomic hot-reload.
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 )
@@ -16,6 +22,7 @@ import (
 type Config struct {
 	Listen    ListenConfig     `json:"listen"`
 	TLS       TLSConfig        `json:"tls"`
+	Timeouts  TimeoutConfig    `json:"timeouts"`
 	Upstreams []UpstreamConfig `json:"upstreams"`
 	Admission AdmissionConfig  `json:"admission"`
 	Breaker   BreakerConfig    `json:"breaker"`
@@ -27,32 +34,43 @@ type Config struct {
 type ListenConfig struct {
 	HTTP  string `json:"http"`  // e.g. ":8080" ("" disables the plaintext listener)
 	HTTPS string `json:"https"` // e.g. ":8443" ("" disables the TLS listener)
-	Panel string `json:"panel"` // e.g. "127.0.0.1:9000" (bind to loopback in production)
+	Panel string `json:"panel"` // e.g. "127.0.0.1:9000" (keep on loopback)
+
+	// Peers whose X-Forwarded-For is believed. Leave empty when clients connect
+	// directly: anyone listed here can choose the client IP that gets logged.
+	TrustedProxies []string `json:"trustedProxies"`
 }
 
 // TLSConfig selects how the HTTPS listener obtains certificates.
 //
 //	mode "off"    -> no HTTPS listener
-//	mode "manual" -> load CertFile/KeyFile from disk
-//	mode "acme"   -> CertMagic auto-provisions per-host certs via Let's Encrypt
+//	mode "manual" -> load CertFile/KeyFile from disk (re-read on SIGHUP)
+//	mode "acme"   -> CertMagic provisions a certificate per upstream host
 type TLSConfig struct {
-	Mode         string `json:"mode"`
-	CertFile     string `json:"certFile"`
-	KeyFile      string `json:"keyFile"`
-	ACMEEmail    string `json:"acmeEmail"`
-	ACMEStaging  bool   `json:"acmeStaging"`  // use LE staging endpoint while testing
-	ACMECacheDir string `json:"acmeCacheDir"` // where CertMagic stores certs/keys
+	Mode          string `json:"mode"`
+	CertFile      string `json:"certFile"`
+	KeyFile       string `json:"keyFile"`
+	RedirectHTTP  bool   `json:"redirectHttp"` // answer plaintext requests with a redirect to https
+	ACMEEmail     string `json:"acmeEmail"`
+	ACMEStaging   bool   `json:"acmeStaging"`   // use the Let's Encrypt staging endpoint while testing
+	ACMEDirectory string `json:"acmeDirectory"` // optional; directory URL of another ACME CA
+	ACMECacheDir  string `json:"acmeCacheDir"`  // where certificates and keys are stored
+}
+
+type TimeoutConfig struct {
+	ReadHeaderMs     int `json:"readHeaderMs"`     // time allowed to send request headers
+	ReadBodyMs       int `json:"readBodyMs"`       // time allowed to send a body that is being inspected
+	IdleMs           int `json:"idleMs"`           // keep-alive connection idle time
+	UpstreamHeaderMs int `json:"upstreamHeaderMs"` // time a backend may take to start answering
 }
 
 // UpstreamConfig maps an inbound Host header to one or more backend targets.
-// A customer points a CNAME or A record at this proxy; we route on Host/SNI, so
-// either DNS record type works identically.
 type UpstreamConfig struct {
-	Host    string   `json:"host"`            // e.g. "app.example.com"
-	Target  string   `json:"target"`          // single backend, e.g. "http://127.0.0.1:3000"
-	Targets []string `json:"targets"`         // optional pool for round-robin load balancing
-	WAF     string   `json:"waf,omitempty"`   // "" inherits global; else "block"|"detect"|"off"
-	Bypass  bool     `json:"bypass"`          // per-upstream bridge (force passthrough)
+	Host    string   `json:"host"`          // e.g. "app.example.com"
+	Target  string   `json:"target"`        // single backend, e.g. "http://127.0.0.1:3000"
+	Targets []string `json:"targets"`       // optional pool for round-robin load balancing
+	WAF     string   `json:"waf,omitempty"` // "" inherits global; else "block"|"detect"|"off"
+	Bypass  bool     `json:"bypass"`        // per-upstream bridge (force passthrough)
 }
 
 // Backends returns the effective target list (Targets if set, else the single Target).
@@ -80,38 +98,51 @@ type BreakerConfig struct {
 	MinRequests    int     `json:"minRequests"`    // min samples before the breaker may trip
 }
 
-// WAFMode is the enforcement posture.
+// WAF enforcement postures.
 const (
 	ModeBlock  = "block"  // matched requests are rejected
 	ModeDetect = "detect" // matched requests are logged but allowed through
 	ModeOff    = "off"    // WAF evaluation skipped entirely
 )
 
+// What to do with a request body over one of the limits.
+const (
+	BodyLimitReject  = "reject"  // answer 413
+	BodyLimitPartial = "partial" // inspect up to the limit and forward everything
+)
+
 type WAFConfig struct {
-	Mode         string `json:"mode"`         // block|detect|off (global default)
-	InspectBody  bool   `json:"inspectBody"`  // buffer & inspect request bodies
-	MaxBodyBytes int64  `json:"maxBodyBytes"` // cap on buffered request body (bytes)
+	Mode            string `json:"mode"`            // block|detect|off (global default)
+	InspectBody     bool   `json:"inspectBody"`     // buffer & inspect request bodies
+	MaxBodyBytes    int64  `json:"maxBodyBytes"`    // cap on buffered request body (bytes)
+	MaxTextBytes    int64  `json:"maxTextBytes"`    // cap on body text run through the rules; uploaded files do not count
+	BodyLimitAction string `json:"bodyLimitAction"` // reject|partial
 
-	// Response-phase inspection. Headers are always inspected when a phase is
-	// run; body inspection additionally buffers up to MaxResponseBodyBytes,
-	// which costs memory and latency, so it is opt-in.
-	InspectResponse          bool  `json:"inspectResponse"`          // run response-phase rules at all
-	InspectResponseBody      bool  `json:"inspectResponseBody"`      // also buffer & inspect response bodies
-	MaxResponseBodyBytes     int64 `json:"maxResponseBodyBytes"`     // cap on buffered response body (bytes)
-	OutboundAnomalyThreshold int   `json:"outboundAnomalyThreshold"` // CRS outbound anomaly score threshold (0=CRS default)
+	// Response-phase inspection. Body inspection additionally buffers up to
+	// MaxResponseBodyBytes per response, so it is opt-in.
+	InspectResponse          bool  `json:"inspectResponse"`
+	InspectResponseBody      bool  `json:"inspectResponseBody"`
+	MaxResponseBodyBytes     int64 `json:"maxResponseBodyBytes"`
+	OutboundAnomalyThreshold int   `json:"outboundAnomalyThreshold"` // 0 = CRS default
 
-	ParanoiaLevel      int    `json:"paranoiaLevel"`      // CRS paranoia level 1..4
-	AnomalyThreshold   int    `json:"anomalyThreshold"`   // CRS inbound anomaly score threshold
-	CustomRulesPath    string `json:"customRulesPath"`    // optional extra SecLang file to inline
-	AutoBypassOnPanics int    `json:"autoBypassOnPanics"` // if >0, flip global bypass after N WAF panics (0=off)
+	ParanoiaLevel    int      `json:"paranoiaLevel"`    // CRS paranoia level 1..4
+	AnomalyThreshold int      `json:"anomalyThreshold"` // CRS inbound anomaly score threshold
+	AllowedMethods   []string `json:"allowedMethods"`   // empty = CRS default (GET HEAD POST OPTIONS)
+	ExclusionsPath   string   `json:"exclusionsPath"`   // optional SecLang file loaded before the CRS
+	CustomRulesPath  string   `json:"customRulesPath"`  // optional SecLang file loaded after the CRS
+
+	FailOpen           bool `json:"failOpen"`           // forward uninspected when the engine itself errors
+	AutoBypassOnPanics int  `json:"autoBypassOnPanics"` // if >0, open the bridge after N WAF panics
 }
 
 type LoggingConfig struct {
 	Sink            string   `json:"sink"`            // "disk"|"s3"|"both"|"stdout"|"none"
 	DiskPath        string   `json:"diskPath"`        // JSONL file path for the disk sink
 	RotateMB        int      `json:"rotateMB"`        // rotate the disk file at this size (0=never)
+	MaxFiles        int      `json:"maxFiles"`        // rotated files to keep (0=all)
 	FlushIntervalMs int      `json:"flushIntervalMs"` // max latency before buffered events are flushed
 	BufferSize      int      `json:"bufferSize"`      // in-memory event channel capacity
+	RedactParams    []string `json:"redactParams"`    // extra query parameters whose values are not logged
 	S3              S3Config `json:"s3"`
 }
 
@@ -120,17 +151,30 @@ type S3Config struct {
 	Region          string `json:"region"`
 	Prefix          string `json:"prefix"`          // key prefix, e.g. "waf-logs/"
 	AccessKeyID     string `json:"accessKeyId"`     // optional; empty => default AWS cred chain (env/role)
-	SecretAccessKey string `json:"secretAccessKey"` // optional; pairs with AccessKeyID
+	SecretAccessKey string `json:"secretAccessKey"` // "env:NAME" or "file:/path"
 	Endpoint        string `json:"endpoint"`        // optional; for S3-compatible stores (MinIO, R2)
 	BatchSize       int    `json:"batchSize"`       // events per uploaded object
 	FlushIntervalMs int    `json:"flushIntervalMs"` // max latency before a partial batch is uploaded
+
+	secret string
 }
+
+// Secret returns the resolved secret access key.
+func (s S3Config) Secret() string { return s.secret }
 
 type PanelConfig struct {
 	Enabled bool   `json:"enabled"`
 	User    string `json:"user"`
-	Pass    string `json:"pass"`
+	Pass    string `json:"pass"` // "env:NAME" or "file:/path"
+
+	password string
 }
+
+// Password returns the resolved console password.
+func (p PanelConfig) Password() string { return p.password }
+
+// MinPasswordLen is the shortest console password that is accepted.
+const MinPasswordLen = 12
 
 // Load reads and parses a config file, then applies defaults and validates it.
 func Load(path string) (*Config, error) {
@@ -139,167 +183,299 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
 	var c Config
-	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	c.applyDefaults()
-	if err := c.Validate(); err != nil {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("parse config: unexpected data after the JSON document")
+	}
+	if err := c.Prepare(); err != nil {
 		return nil, err
 	}
 	return &c, nil
 }
 
-// Save atomically writes the config back to disk (write-temp-then-rename).
+// Save atomically writes the config back to disk. The directory must be
+// writable, because the file is replaced and not rewritten in place.
 func Save(path string, c *Config) error {
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("save config: %w", err)
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(append(b, '\n'))
+	err = errors.Join(err, f.Sync(), f.Close())
+	if err != nil {
+		return fmt.Errorf("save config: %w", err)
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return fmt.Errorf("save config: %w", err)
+	}
+	return nil
+}
+
+// Prepare applies defaults, validates, and resolves secret references. A config
+// must be prepared before any component uses it.
+func (c *Config) Prepare() error {
+	c.applyDefaults()
+	if err := c.Validate(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return c.resolveSecrets()
 }
 
 func (c *Config) applyDefaults() {
 	if c.Listen.HTTP == "" && c.Listen.HTTPS == "" {
 		c.Listen.HTTP = ":8080"
 	}
-	if c.Listen.Panel == "" {
-		c.Listen.Panel = "127.0.0.1:9000"
-	}
-	if c.TLS.Mode == "" {
-		c.TLS.Mode = "off"
-	}
-	if c.TLS.ACMECacheDir == "" {
-		c.TLS.ACMECacheDir = "./certs"
-	}
-	if c.Admission.MaxConcurrent <= 0 {
-		c.Admission.MaxConcurrent = 256
-	}
-	if c.Admission.QueueSize < 0 {
-		c.Admission.QueueSize = 0
-	}
-	if c.Admission.QueueTimeoutMs <= 0 {
-		c.Admission.QueueTimeoutMs = 3000
-	}
-	if c.Breaker.WindowSize <= 0 {
-		c.Breaker.WindowSize = 50
-	}
+	defaultStr(&c.Listen.Panel, "127.0.0.1:9000")
+	defaultStr(&c.TLS.Mode, "off")
+	defaultStr(&c.TLS.ACMECacheDir, "./certs")
+
+	defaultInt(&c.Timeouts.ReadHeaderMs, 10_000)
+	defaultInt(&c.Timeouts.ReadBodyMs, 30_000)
+	defaultInt(&c.Timeouts.IdleMs, 120_000)
+	defaultInt(&c.Timeouts.UpstreamHeaderMs, 60_000)
+
+	defaultInt(&c.Admission.MaxConcurrent, 256)
+	c.Admission.QueueSize = max(c.Admission.QueueSize, 0)
+	defaultInt(&c.Admission.QueueTimeoutMs, 3000)
+
+	defaultInt(&c.Breaker.WindowSize, 50)
 	if c.Breaker.ErrorThreshold <= 0 {
 		c.Breaker.ErrorThreshold = 0.5
 	}
-	if c.Breaker.CooldownMs <= 0 {
-		c.Breaker.CooldownMs = 10000
-	}
-	if c.Breaker.MinRequests <= 0 {
-		c.Breaker.MinRequests = 20
-	}
-	if c.WAF.Mode == "" {
-		c.WAF.Mode = ModeBlock
-	}
-	if c.WAF.MaxBodyBytes <= 0 {
-		c.WAF.MaxBodyBytes = 1 << 20 // 1 MiB
-	}
-	if c.WAF.MaxResponseBodyBytes <= 0 {
-		c.WAF.MaxResponseBodyBytes = 512 << 10 // 512 KiB
-	}
-	// Body inspection implies the response phase runs at all.
+	defaultInt(&c.Breaker.CooldownMs, 10_000)
+	defaultInt(&c.Breaker.MinRequests, 20)
+
+	defaultStr(&c.WAF.Mode, ModeBlock)
+	defaultStr(&c.WAF.BodyLimitAction, BodyLimitReject)
+	defaultInt(&c.WAF.MaxBodyBytes, 1<<20)
+	defaultInt(&c.WAF.MaxTextBytes, 128<<10)
+	defaultInt(&c.WAF.MaxResponseBodyBytes, 512<<10)
 	if c.WAF.InspectResponseBody {
 		c.WAF.InspectResponse = true
 	}
-	if c.WAF.ParanoiaLevel <= 0 {
-		c.WAF.ParanoiaLevel = 1
-	}
-	if c.WAF.AnomalyThreshold <= 0 {
-		c.WAF.AnomalyThreshold = 5
-	}
-	if c.Logging.Sink == "" {
-		c.Logging.Sink = "disk"
-	}
-	if c.Logging.DiskPath == "" {
-		c.Logging.DiskPath = "./logs/events.jsonl"
-	}
-	if c.Logging.FlushIntervalMs <= 0 {
-		c.Logging.FlushIntervalMs = 1000
-	}
-	if c.Logging.BufferSize <= 0 {
-		c.Logging.BufferSize = 4096
-	}
-	if c.Logging.S3.BatchSize <= 0 {
-		c.Logging.S3.BatchSize = 500
-	}
-	if c.Logging.S3.FlushIntervalMs <= 0 {
-		c.Logging.S3.FlushIntervalMs = 5000
-	}
-	if c.Logging.S3.Prefix == "" {
-		c.Logging.S3.Prefix = "waf-logs/"
+	defaultInt(&c.WAF.ParanoiaLevel, 1)
+	defaultInt(&c.WAF.AnomalyThreshold, 5)
+
+	defaultStr(&c.Logging.Sink, "disk")
+	defaultStr(&c.Logging.DiskPath, "./logs/events.jsonl")
+	defaultInt(&c.Logging.FlushIntervalMs, 1000)
+	defaultInt(&c.Logging.BufferSize, 4096)
+	defaultInt(&c.Logging.S3.BatchSize, 500)
+	defaultInt(&c.Logging.S3.FlushIntervalMs, 5000)
+	defaultStr(&c.Logging.S3.Prefix, "waf-logs/")
+}
+
+func defaultStr(p *string, v string) {
+	if *p == "" {
+		*p = v
 	}
 }
 
-// Validate performs basic sanity checks that would otherwise surface as
-// confusing runtime failures.
+func defaultInt[T int | int64](p *T, v T) {
+	if *p <= 0 {
+		*p = v
+	}
+}
+
+// Coraza refuses body limits above this.
+const maxBodyLimit = 1 << 30
+
+// Keep in step with admission.MaxCapacity, which this package does not import.
+const maxConcurrentCeiling = 65536
+
+var methodToken = regexp.MustCompile(`^[A-Z]+$`)
+
+// Validate performs sanity checks that would otherwise surface as confusing
+// runtime failures.
 func (c *Config) Validate() error {
 	if len(c.Upstreams) == 0 {
-		return fmt.Errorf("config: at least one upstream is required")
+		return errors.New("config: at least one upstream is required")
 	}
 	seen := map[string]bool{}
 	for i, u := range c.Upstreams {
-		if u.Host == "" {
-			return fmt.Errorf("config: upstreams[%d].host is empty", i)
+		if err := validateUpstream(i, u); err != nil {
+			return err
 		}
 		host := strings.ToLower(u.Host)
 		if seen[host] {
 			return fmt.Errorf("config: duplicate upstream host %q", u.Host)
 		}
 		seen[host] = true
-		backends := u.Backends()
-		if len(backends) == 0 {
-			return fmt.Errorf("config: upstream %q has no target/targets", u.Host)
-		}
-		for _, b := range backends {
-			pu, err := url.Parse(b)
-			if err != nil || pu.Scheme == "" || pu.Host == "" {
-				return fmt.Errorf("config: upstream %q has invalid target %q", u.Host, b)
-			}
-		}
-		if u.WAF != "" && u.WAF != ModeBlock && u.WAF != ModeDetect && u.WAF != ModeOff {
-			return fmt.Errorf("config: upstream %q has invalid waf mode %q", u.Host, u.WAF)
-		}
 	}
-	switch c.TLS.Mode {
-	case "off", "manual", "acme":
+	if _, err := c.Listen.TrustedPrefixes(); err != nil {
+		return err
+	}
+	if err := c.TLS.validate(c.Listen); err != nil {
+		return err
+	}
+	if err := c.WAF.validate(); err != nil {
+		return err
+	}
+	if n := c.Admission.MaxConcurrent; n < 1 || n > maxConcurrentCeiling {
+		return fmt.Errorf("config: admission.maxConcurrent must be 1..%d, got %d", maxConcurrentCeiling, n)
+	}
+	if t := c.Breaker.ErrorThreshold; t <= 0 || t > 1 {
+		return fmt.Errorf("config: breaker.errorThreshold must be in (0,1], got %v", t)
+	}
+	switch c.Logging.Sink {
+	case "disk", "stdout", "none":
+	case "s3", "both":
+		if c.Logging.S3.Bucket == "" {
+			return fmt.Errorf("config: logging.sink=%s requires logging.s3.bucket", c.Logging.Sink)
+		}
 	default:
-		return fmt.Errorf("config: tls.mode must be off|manual|acme, got %q", c.TLS.Mode)
+		return fmt.Errorf("config: logging.sink must be disk|s3|both|stdout|none, got %q", c.Logging.Sink)
 	}
-	if c.TLS.Mode == "manual" && (c.TLS.CertFile == "" || c.TLS.KeyFile == "") {
-		return fmt.Errorf("config: tls.mode=manual requires certFile and keyFile")
-	}
-	if c.TLS.Mode != "off" && c.Listen.HTTPS == "" {
-		return fmt.Errorf("config: tls.mode=%s requires listen.https to be set", c.TLS.Mode)
-	}
-	switch c.WAF.Mode {
-	case ModeBlock, ModeDetect, ModeOff:
-	default:
-		return fmt.Errorf("config: waf.mode must be block|detect|off, got %q", c.WAF.Mode)
-	}
-	if c.WAF.ParanoiaLevel < 1 || c.WAF.ParanoiaLevel > 4 {
-		return fmt.Errorf("config: waf.paranoiaLevel must be 1..4, got %d", c.WAF.ParanoiaLevel)
-	}
-	// Keep in step with admission.MaxCapacity (duplicated here so the config
-	// package stays free of internal imports).
-	const maxConcurrentCeiling = 65536
-	if c.Admission.MaxConcurrent < 1 || c.Admission.MaxConcurrent > maxConcurrentCeiling {
-		return fmt.Errorf("config: admission.maxConcurrent must be 1..%d, got %d",
-			maxConcurrentCeiling, c.Admission.MaxConcurrent)
-	}
-	if c.Breaker.ErrorThreshold <= 0 || c.Breaker.ErrorThreshold > 1 {
-		return fmt.Errorf("config: breaker.errorThreshold must be in (0,1], got %v", c.Breaker.ErrorThreshold)
+	if c.Panel.Enabled && c.Panel.User == "" {
+		return errors.New("config: panel.user is required when the panel is enabled")
 	}
 	return nil
+}
+
+func validateUpstream(i int, u UpstreamConfig) error {
+	if u.Host == "" {
+		return fmt.Errorf("config: upstreams[%d].host is empty", i)
+	}
+	if strings.ContainsAny(u.Host, "/ \t") {
+		return fmt.Errorf("config: upstream host %q must be a bare hostname, without a scheme or path", u.Host)
+	}
+	if _, _, err := net.SplitHostPort(u.Host); err == nil {
+		return fmt.Errorf("config: upstream host %q must not include a port", u.Host)
+	}
+	backends := u.Backends()
+	if len(backends) == 0 {
+		return fmt.Errorf("config: upstream %q has no target/targets", u.Host)
+	}
+	for _, b := range backends {
+		pu, err := url.Parse(b)
+		if err != nil || pu.Host == "" || (pu.Scheme != "http" && pu.Scheme != "https") {
+			return fmt.Errorf("config: upstream %q has invalid target %q (want http:// or https://)", u.Host, b)
+		}
+	}
+	switch u.WAF {
+	case "", ModeBlock, ModeDetect, ModeOff:
+		return nil
+	default:
+		return fmt.Errorf("config: upstream %q has invalid waf mode %q", u.Host, u.WAF)
+	}
+}
+
+func (t TLSConfig) validate(l ListenConfig) error {
+	switch t.Mode {
+	case "off":
+		if t.RedirectHTTP {
+			return errors.New("config: tls.redirectHttp needs tls.mode=manual or acme")
+		}
+		if l.HTTP == "" {
+			return errors.New("config: listen.https is set but tls.mode is off, so nothing would be served")
+		}
+		return nil
+	case "manual":
+		if t.CertFile == "" || t.KeyFile == "" {
+			return errors.New("config: tls.mode=manual requires certFile and keyFile")
+		}
+	case "acme":
+		if t.ACMEDirectory != "" && !strings.HasPrefix(t.ACMEDirectory, "https://") {
+			return fmt.Errorf("config: tls.acmeDirectory must be an https:// URL, got %q", t.ACMEDirectory)
+		}
+	default:
+		return fmt.Errorf("config: tls.mode must be off|manual|acme, got %q", t.Mode)
+	}
+	if l.HTTPS == "" {
+		return fmt.Errorf("config: tls.mode=%s requires listen.https to be set", t.Mode)
+	}
+	return nil
+}
+
+func (w WAFConfig) validate() error {
+	switch w.Mode {
+	case ModeBlock, ModeDetect, ModeOff:
+	default:
+		return fmt.Errorf("config: waf.mode must be block|detect|off, got %q", w.Mode)
+	}
+	switch w.BodyLimitAction {
+	case BodyLimitReject, BodyLimitPartial:
+	default:
+		return fmt.Errorf("config: waf.bodyLimitAction must be reject|partial, got %q", w.BodyLimitAction)
+	}
+	if w.ParanoiaLevel < 1 || w.ParanoiaLevel > 4 {
+		return fmt.Errorf("config: waf.paranoiaLevel must be 1..4, got %d", w.ParanoiaLevel)
+	}
+	if w.MaxBodyBytes >= maxBodyLimit || w.MaxResponseBodyBytes >= maxBodyLimit {
+		return fmt.Errorf("config: waf body limits must be below %d bytes", maxBodyLimit)
+	}
+	for _, m := range w.AllowedMethods {
+		if !methodToken.MatchString(m) {
+			return fmt.Errorf("config: waf.allowedMethods has invalid method %q", m)
+		}
+	}
+	return nil
+}
+
+// TrustedPrefixes parses TrustedProxies, accepting both CIDRs and bare addresses.
+func (l ListenConfig) TrustedPrefixes() ([]netip.Prefix, error) {
+	out := make([]netip.Prefix, 0, len(l.TrustedProxies))
+	for _, s := range l.TrustedProxies {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("config: listen.trustedProxies has invalid entry %q", s)
+		}
+		out = append(out, netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()))
+	}
+	return out, nil
+}
+
+func (c *Config) resolveSecrets() error {
+	var err error
+	if c.Panel.Enabled {
+		if c.Panel.password, err = resolveSecret(c.Panel.Pass); err != nil {
+			return fmt.Errorf("config: panel.pass: %w", err)
+		}
+		if len(c.Panel.password) < MinPasswordLen {
+			return fmt.Errorf("config: panel.pass must resolve to at least %d characters", MinPasswordLen)
+		}
+	}
+	if c.Logging.S3.AccessKeyID != "" {
+		if c.Logging.S3.secret, err = resolveSecret(c.Logging.S3.SecretAccessKey); err != nil {
+			return fmt.Errorf("config: logging.s3.secretAccessKey: %w", err)
+		}
+	}
+	return nil
+}
+
+// resolveSecret reads a secret from where the config points. Literal values are
+// refused, so the config file never holds a credential.
+func resolveSecret(ref string) (string, error) {
+	kind, arg, _ := strings.Cut(ref, ":")
+	switch {
+	case kind == "env" && arg != "":
+		v := os.Getenv(arg)
+		if v == "" {
+			return "", fmt.Errorf("environment variable %s is not set", arg)
+		}
+		return v, nil
+	case kind == "file" && arg != "":
+		b, err := os.ReadFile(arg)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	default:
+		return "", errors.New(`must be "env:NAME" or "file:/path", not the secret itself`)
+	}
 }
 
 // Manager holds the active *Config behind an atomic pointer so readers on the
@@ -315,34 +491,14 @@ func NewManager(path string, initial *Config) *Manager {
 	return m
 }
 
-// Get returns the current config snapshot. Safe for concurrent use.
+// Get returns the current config snapshot, which callers must not modify.
 func (m *Manager) Get() *Config { return m.cur.Load() }
 
 // Path returns the backing file path.
 func (m *Manager) Path() string { return m.path }
 
-// Set validates and swaps in a new config, persisting it to disk.
-func (m *Manager) Set(c *Config) error {
-	c.applyDefaults()
-	if err := c.Validate(); err != nil {
-		return err
-	}
-	if err := Save(m.path, c); err != nil {
-		return err
-	}
-	m.cur.Store(c)
-	return nil
-}
-
-// Reload re-reads the config file from disk and swaps it in.
-func (m *Manager) Reload() error {
-	c, err := Load(m.path)
-	if err != nil {
-		return err
-	}
-	m.cur.Store(c)
-	return nil
-}
+// Store swaps in a config that has already been prepared.
+func (m *Manager) Store(c *Config) { m.cur.Store(c) }
 
 // EffectiveMode resolves a per-upstream mode against the global default.
 func (c *Config) EffectiveMode(u UpstreamConfig) string {

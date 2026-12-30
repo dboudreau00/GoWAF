@@ -8,11 +8,6 @@
 // ceiling (MaxCapacity). Acquiring takes a token, releasing returns one, and the
 // limit is changed at runtime by adding or retiring tokens -- which is what
 // makes maxConcurrent tunable without a restart.
-//
-// This logic is a direct port of the model in validate_concurrency.py, which
-// asserts the invariants: concurrency never exceeds the limit, overload is shed
-// (queue-full and wait-timeout), shrinking never terminates in-flight work, and
-// repeated resizing leaks no capacity.
 package admission
 
 import (
@@ -22,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/example/gowafyourself/internal/metrics"
+	"github.com/dboudreau00/GoWAF/internal/metrics"
 )
 
 // MaxCapacity is the hard ceiling on maxConcurrent. The backing channel is

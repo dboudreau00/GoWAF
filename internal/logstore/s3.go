@@ -5,10 +5,9 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -18,52 +17,49 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
-	appcfg "github.com/example/gowafyourself/internal/config"
+	"github.com/dboudreau00/GoWAF/internal/config"
 )
 
-// s3Sink accumulates events and periodically flushes them to S3 as gzipped
-// NDJSON objects. Request signing (SigV4) is handled entirely by the AWS SDK,
-// so there is no hand-rolled cryptography here.
+// maxBufferedBatches bounds what is held in memory while the store is down.
+const maxBufferedBatches = 20
+
+const s3PutTimeout = 10 * time.Second
+
+// s3Sink uploads events as gzipped NDJSON objects from its own goroutine, so a
+// slow or unreachable store never holds up the other sinks.
 type s3Sink struct {
 	client    *s3.Client
 	bucket    string
 	prefix    string
 	batchSize int
-	flush     time.Duration
+	drop      func(int)
 
 	mu   sync.Mutex
 	buf  []Event
+	wake chan struct{}
 	quit chan struct{}
 	done chan struct{}
-	once sync.Once
 }
 
-func newS3Sink(cfg appcfg.S3Config) (*s3Sink, error) {
-	if cfg.Bucket == "" {
-		return nil, fmt.Errorf("logstore/s3: bucket is required for the s3 sink")
-	}
-
-	loadOpts := []func(*awscfg.LoadOptions) error{}
+func newS3Sink(cfg config.S3Config, drop func(int)) (*s3Sink, error) {
+	var opts []func(*awscfg.LoadOptions) error
 	if cfg.Region != "" {
-		loadOpts = append(loadOpts, awscfg.WithRegion(cfg.Region))
+		opts = append(opts, awscfg.WithRegion(cfg.Region))
 	}
-	// If explicit keys are provided use them, otherwise fall back to the default
-	// AWS credential chain (environment, shared config, or IAM instance role).
 	if cfg.AccessKeyID != "" {
-		loadOpts = append(loadOpts, awscfg.WithCredentialsProvider(
-			credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
-		))
+		opts = append(opts, awscfg.WithCredentialsProvider(
+			credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.Secret(), "")))
 	}
-	awsConf, err := awscfg.LoadDefaultConfig(context.Background(), loadOpts...)
+	awsConf, err := awscfg.LoadDefaultConfig(context.Background(), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("logstore/s3: load aws config: %w", err)
 	}
-
 	client := s3.NewFromConfig(awsConf, func(o *s3.Options) {
 		if cfg.Endpoint != "" {
-			// For S3-compatible stores (MinIO, Cloudflare R2, etc.).
 			o.BaseEndpoint = aws.String(cfg.Endpoint)
 			o.UsePathStyle = true
+			// Several S3-compatible stores refuse the SDK's default checksums.
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		}
 	})
 
@@ -72,105 +68,110 @@ func newS3Sink(cfg appcfg.S3Config) (*s3Sink, error) {
 		bucket:    cfg.Bucket,
 		prefix:    cfg.Prefix,
 		batchSize: cfg.BatchSize,
-		flush:     time.Duration(cfg.FlushIntervalMs) * time.Millisecond,
+		drop:      drop,
+		wake:      make(chan struct{}, 1),
 		quit:      make(chan struct{}),
 		done:      make(chan struct{}),
 	}
-	go s.loop()
+	go s.loop(time.Duration(cfg.FlushIntervalMs) * time.Millisecond)
 	return s, nil
 }
 
 func (s *s3Sink) Write(evts []Event) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.buf)+len(evts) > max(maxBufferedBatches*s.batchSize, maxBatch) {
+		return errors.New("logstore/s3: upload backlog is full")
+	}
 	s.buf = append(s.buf, evts...)
-	n := len(s.buf)
-	s.mu.Unlock()
-	if n >= s.batchSize {
-		s.flushNow()
+	if len(s.buf) >= s.batchSize {
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
 	}
 	return nil
 }
 
-func (s *s3Sink) loop() {
+func (s *s3Sink) loop(interval time.Duration) {
 	defer close(s.done)
-	ticker := time.NewTicker(s.flush)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			s.flushNow()
+		case <-s.wake:
 		case <-s.quit:
-			s.flushNow()
+			if n := s.upload(); n > 0 {
+				s.drop(n)
+			}
 			return
 		}
+		s.upload()
 	}
 }
 
-// flushNow swaps out the current buffer and uploads it as one object.
-func (s *s3Sink) flushNow() {
+// upload sends everything buffered as one object. On failure the events go back
+// to the front of the buffer for the next attempt, and their count is returned.
+func (s *s3Sink) upload() (pending int) {
 	s.mu.Lock()
-	if len(s.buf) == 0 {
-		s.mu.Unlock()
-		return
-	}
 	batch := s.buf
 	s.buf = nil
 	s.mu.Unlock()
+	if len(batch) == 0 {
+		return 0
+	}
+	if err := s.put(batch); err != nil {
+		log.Printf("logstore/s3: upload failed, %d events kept for retry: %v", len(batch), err)
+		s.mu.Lock()
+		s.buf = append(batch, s.buf...)
+		s.mu.Unlock()
+		return len(batch)
+	}
+	return 0
+}
 
+func (s *s3Sink) put(batch []Event) error {
 	payload, err := gzipNDJSON(batch)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "logstore/s3: encode: %v\n", err)
-		return
+		return err
 	}
-
-	key := s.objectKey(time.Now())
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), s3PutTimeout)
 	defer cancel()
 	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:          aws.String(s.bucket),
-		Key:             aws.String(key),
+		Key:             aws.String(objectKey(s.prefix, time.Now())),
 		Body:            bytes.NewReader(payload),
 		ContentType:     aws.String("application/x-ndjson"),
 		ContentEncoding: aws.String("gzip"),
 	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "logstore/s3: put %s: %v\n", key, err)
-	}
+	return err
 }
 
-func (s *s3Sink) objectKey(t time.Time) string {
-	prefix := s.prefix
+func objectKey(prefix string, t time.Time) string {
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
-	var r [6]byte
-	_, _ = rand.Read(r[:])
-	return fmt.Sprintf("%s%s/%s.ndjson.gz",
-		prefix,
-		t.UTC().Format("2006/01/02"),
-		t.UTC().Format("15-04-05")+"-"+hex.EncodeToString(r[:]),
-	)
+	return prefix + t.UTC().Format("2006/01/02/15-04-05") + "-" + rand.Text()[:12] + ".ndjson.gz"
 }
 
 func (s *s3Sink) Close() error {
-	s.once.Do(func() {
-		close(s.quit)
-		<-s.done
-	})
+	close(s.quit)
+	<-s.done
 	return nil
 }
 
 func gzipNDJSON(evts []Event) ([]byte, error) {
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	enc := json.NewEncoder(gz)
-	for _, e := range evts {
-		if err := enc.Encode(e); err != nil {
-			return nil, err
-		}
+	var lines, out bytes.Buffer
+	if err := encodeLines(&lines, evts); err != nil {
+		return nil, err
+	}
+	gz := gzip.NewWriter(&out)
+	if _, err := gz.Write(lines.Bytes()); err != nil {
+		return nil, err
 	}
 	if err := gz.Close(); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return out.Bytes(), nil
 }

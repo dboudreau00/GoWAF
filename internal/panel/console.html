@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GoWAFyourself console</title>
+<style nonce="{{.Nonce}}">
+  :root {
+    color-scheme: dark;
+    --bg:#0B1017; --surface:#131B26; --surface2:#1A2432; --line:#22303F;
+    --text:#E3ECF5; --dim:#8296AB;
+    --signal:#4FC3E8; --pass:#43D9A3; --warn:#F2B75C; --alarm:#FF5D6C;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin:0 auto; padding:28px 22px 60px; background:var(--bg); color:var(--text);
+    font-family:var(--mono); font-size:13px; line-height:1.55; max-width:1080px;
+    -webkit-font-smoothing:antialiased;
+  }
+  p { margin:0; }
+  .gap { margin-top:12px; }
+
+  .top { display:flex; align-items:baseline; gap:16px; flex-wrap:wrap; margin-bottom:4px; }
+  h1 { font-size:20px; font-weight:700; letter-spacing:-0.02em; margin:0; }
+  h1 .go { color:var(--dim); }
+  h1 .waf { color:var(--signal); }
+  .tag { color:var(--dim); font-size:11px; letter-spacing:0.14em; text-transform:uppercase; }
+  .top .right { margin-left:auto; display:flex; gap:8px; align-items:center; }
+
+  .pill { font-size:11px; padding:3px 9px; border-radius:2px; border:1px solid var(--line);
+          color:var(--dim); letter-spacing:0.06em; text-transform:uppercase; white-space:nowrap; }
+  .pill.block { color:var(--pass); border-color:#2A5B49; }
+  .pill.detect { color:var(--warn); border-color:#5C4A29; }
+  .pill.off, .pill.alarm { color:var(--alarm); border-color:#5C2A31; background:#1E1116; }
+
+  .notice { margin:14px 0 0; padding:9px 12px; border-left:2px solid var(--signal);
+            background:var(--surface); font-size:12px; }
+
+  .strip-wrap { margin:22px 0 8px; padding:16px 18px 12px; background:var(--surface);
+                border:1px solid var(--line); border-radius:3px; }
+  .strip-head { display:flex; align-items:baseline; gap:10px; margin-bottom:12px; }
+  .strip-head h2 { margin:0; }
+  .strip-head .count { color:var(--dim); font-size:11px; margin-left:auto; }
+  .strip { display:flex; align-items:flex-end; gap:1px; height:46px;
+           border-bottom:1px solid var(--line); padding-bottom:1px; }
+  .strip i { display:block; flex:1 1 4px; max-width:8px; border-radius:1px 1px 0 0; }
+  .strip i.allow  { height:26%; }
+  .strip i.detect { height:64%; }
+  .strip i.block  { height:100%; }
+  .strip i.shed   { height:46%; }
+  .strip i.error  { height:80%; }
+  .strip .empty { color:var(--dim); font-size:11px; padding-bottom:14px; }
+  .allow { background:#2C6B57; }
+  .detect:not(.pill) { background:var(--warn); }
+  .block:not(.pill) { background:var(--alarm); }
+  .shed { background:#3E4E60; }
+  .error { background:#8C3B45; }
+  .legend { display:flex; gap:16px; margin-top:10px; flex-wrap:wrap; color:var(--dim); font-size:11px; }
+  .legend span { display:flex; align-items:center; gap:6px; }
+  .legend b { width:8px; height:8px; border-radius:1px; display:inline-block; }
+
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:1px;
+          background:var(--line); border:1px solid var(--line); border-radius:3px; overflow:hidden; }
+  .cell { background:var(--surface); padding:11px 13px; }
+  .cell .n { font-size:19px; font-weight:600; letter-spacing:-0.01em; }
+  .cell .l { color:var(--dim); font-size:10px; letter-spacing:0.1em; text-transform:uppercase; margin-top:2px; }
+  .cell.hot .n { color:var(--alarm); }
+  .cell.warm .n { color:var(--warn); }
+
+  h2 { font-size:12px; font-weight:600; letter-spacing:0.12em; text-transform:uppercase;
+       color:var(--dim); margin:30px 0 10px; }
+  .two { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  @media (max-width:760px) { .two { grid-template-columns:1fr; } }
+  .card { background:var(--surface); border:1px solid var(--line); border-radius:3px; padding:14px 16px;
+          overflow-x:auto; }
+  /* Capped, so an attack cannot push the controls off the screen. */
+  .card.log { max-height:330px; overflow-y:auto; padding-top:0; }
+  .card.log th { position:sticky; top:0; background:var(--surface); padding-top:14px; }
+
+  progress { appearance:none; display:block; width:100%; height:6px; border:0; margin:8px 0 10px;
+             background:var(--surface2); color:var(--signal); }
+  progress::-webkit-progress-bar { background:var(--surface2); }
+  progress::-webkit-progress-value { background:var(--signal); }
+  progress::-moz-progress-bar { background:var(--signal); }
+  progress.queue::-webkit-progress-value { background:var(--warn); }
+  progress.queue::-moz-progress-bar { background:var(--warn); }
+  .kv { display:flex; justify-content:space-between; color:var(--dim); font-size:11px; }
+
+  table { border-collapse:collapse; width:100%; font-size:12px; }
+  th { text-align:left; color:var(--dim); font-weight:500; font-size:10px;
+       letter-spacing:0.1em; text-transform:uppercase; padding:0 12px 7px 0; border-bottom:1px solid var(--line);
+       white-space:nowrap; }
+  td { padding:7px 12px 7px 0; border-bottom:1px solid var(--line); vertical-align:top; }
+  tr:last-child td { border-bottom:0; }
+  td.wide { overflow-wrap:anywhere; min-width:180px; }
+  td.nowrap { white-space:nowrap; }
+  .good { color:var(--pass); }
+  .bad { color:var(--alarm); }
+  .mid { color:var(--warn); }
+  .muted { color:var(--dim); }
+
+  input, button {
+    font-family:var(--mono); font-size:12px; color:var(--text);
+    background:var(--surface2); border:1px solid var(--line); border-radius:2px; padding:6px 9px;
+  }
+  input[type=number] { width:104px; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--signal); color:var(--signal); }
+  button.danger:hover { border-color:var(--alarm); color:var(--alarm); }
+  button.primary { border-color:#2A5B49; color:var(--pass); }
+  button:focus-visible, input:focus-visible, .card:focus-visible { outline:2px solid var(--signal); outline-offset:2px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; }
+  .field { display:flex; flex-direction:column; gap:4px; }
+  .field label { color:var(--dim); font-size:10px; letter-spacing:0.08em; text-transform:uppercase; }
+  .check { display:flex; align-items:center; gap:7px; font-size:12px; margin:5px 0; }
+  code { color:var(--signal); }
+  footer { margin-top:34px; padding-top:14px; border-top:1px solid var(--line);
+           color:var(--dim); font-size:11px; display:flex; gap:18px; flex-wrap:wrap; }
+</style>
+</head>
+<body data-mode="{{.S.Mode}}" data-bridge="{{.S.Bridge}}">
+
+  <header class="top">
+    <h1><span class="go">Go</span><span class="waf">WAF</span>yourself</h1>
+    <div class="tag">web application firewall</div>
+    <div class="right">
+      <span class="pill {{.S.Mode}}">mode: {{.S.Mode}}</span>
+      {{if .S.Bridge}}<span class="pill alarm">bridge open: waf skipped</span>
+      {{else}}<span class="pill">bridge closed</span>{{end}}
+    </div>
+  </header>
+
+  {{if .Notice}}<div class="notice" role="status">{{.Notice}}</div>{{end}}
+
+  <section class="strip-wrap">
+    <div class="strip-head">
+      <h2>Decisions</h2>
+      <span class="muted">newest right</span>
+      <span class="count">last <span id="vcount">{{len .S.RecentVerdicts}}</span> requests</span>
+    </div>
+    <div class="strip" id="strip" role="img" aria-label="Outcome of each recent request, newest on the right">
+      {{range .S.RecentVerdicts}}<i class="{{.}}"></i>{{else}}
+      <span class="empty">No traffic yet. Send a request through the proxy and it will appear here.</span>
+      {{end}}
+    </div>
+    <div class="legend">
+      <span><b class="allow"></b>allowed</span>
+      <span><b class="detect"></b>detected</span>
+      <span><b class="block"></b>blocked</span>
+      <span><b class="shed"></b>shed</span>
+      <span><b class="error"></b>error</span>
+    </div>
+  </section>
+
+  <section class="grid" aria-label="Counters">
+    <div class="cell"><div class="n" id="m-total">{{.S.Total}}</div><div class="l">Requests</div></div>
+    <div class="cell{{if .S.Blocked}} hot{{end}}"><div class="n" id="m-blocked" data-tone="hot">{{.S.Blocked}}</div><div class="l">Blocked</div></div>
+    <div class="cell"><div class="n" id="m-blockedresp">{{.S.BlockedResp}}</div><div class="l">Blocked (resp)</div></div>
+    <div class="cell{{if .S.WouldBlock}} warm{{end}}"><div class="n" id="m-detect" data-tone="warm">{{.S.WouldBlock}}</div><div class="l">Detected</div></div>
+    <div class="cell"><div class="n" id="m-inflight">{{.S.Inflight}}</div><div class="l">In flight</div></div>
+    <div class="cell"><div class="n" id="m-queued">{{.S.Queued}}</div><div class="l">Queued</div></div>
+    <div class="cell{{if .S.QueueRejected}} warm{{end}}"><div class="n" id="m-shed" data-tone="warm">{{.S.QueueRejected}}</div><div class="l">Shed</div></div>
+    <div class="cell{{if .S.UpstreamErr}} hot{{end}}"><div class="n" id="m-upstream" data-tone="hot">{{.S.UpstreamErr}}</div><div class="l">Upstream errs</div></div>
+    <div class="cell"><div class="n" id="m-noroute">{{.S.NoRoute}}</div><div class="l">No route</div></div>
+    <div class="cell"><div class="n" id="m-bypassed">{{.S.Bypassed}}</div><div class="l">Bridged</div></div>
+    <div class="cell{{if .S.WAFErrors}} hot{{end}}"><div class="n" id="m-waferrors" data-tone="hot">{{.S.WAFErrors}}</div><div class="l">WAF errors</div></div>
+    <div class="cell{{if .S.LogsDropped}} warm{{end}}"><div class="n" id="m-dropped" data-tone="warm">{{.S.LogsDropped}}</div><div class="l">Logs dropped</div></div>
+  </section>
+
+  <h2>Recent matches</h2>
+  <section class="card log" tabindex="0" aria-label="Recent matches">
+    <table>
+      <thead><tr><th>Time (UTC)</th><th>Action</th><th>Client</th><th>Request</th><th>Rules</th><th>Reference</th></tr></thead>
+      <tbody id="recent">
+        {{range .S.Recent}}
+        <tr>
+          <td class="nowrap">{{.Time.Format "15:04:05"}}</td>
+          <td class="nowrap {{if eq .Action "block"}}bad{{else}}mid{{end}}">{{.Action}} {{.Status}}</td>
+          <td class="nowrap">{{.ClientIP}}</td>
+          <td class="wide">{{.Method}} {{.Host}}{{.Path}}</td>
+          <td class="wide">{{range .Rules}}<div>{{.ID}} {{.Msg}}</div>{{else}}<div>{{.RuleMsg}}</div>{{end}}</td>
+          <td><code>{{.RequestID}}</code></td>
+        </tr>
+        {{else}}<tr><td colspan="6" class="muted">Nothing has matched yet.</td></tr>{{end}}
+      </tbody>
+    </table>
+  </section>
+
+  <div class="two">
+    <div>
+      <h2>Enforcement</h2>
+      <section class="card">
+        <div class="row">
+          <form method="post" action="/mode"><input type="hidden" name="mode" value="block"><button class="primary">Block traffic</button></form>
+          <form method="post" action="/mode"><input type="hidden" name="mode" value="detect"><button>Detect only</button></form>
+          <form method="post" action="/mode"><input type="hidden" name="mode" value="off"><button class="danger">Turn WAF off</button></form>
+        </div>
+        <p class="muted gap">Detect logs what it would have blocked and lets it through. Off skips inspection entirely.</p>
+      </section>
+
+      <h2>Bridge</h2>
+      <section class="card">
+        {{if .S.Bridge}}
+          <p>Traffic is bypassing the WAF and going straight to your backends.</p>
+          <form class="gap" method="post" action="/bridge">
+            <input type="hidden" name="open" value="false"><button class="primary">Close bridge and put the WAF back inline</button>
+          </form>
+        {{else}}
+          <p>The WAF is inline. Open the bridge to pass traffic through untouched if inspection is causing trouble.</p>
+          <form class="gap" method="post" action="/bridge">
+            <input type="hidden" name="open" value="true"><button class="danger">Open bridge and skip the WAF</button>
+          </form>
+        {{end}}
+        {{with .Cfg.WAF.AutoBypassOnPanics}}<p class="muted gap">Opens automatically after {{.}} WAF panics.</p>{{end}}
+      </section>
+    </div>
+
+    <div>
+      <h2>Capacity</h2>
+      <section class="card">
+        <div class="kv"><span id="l-inflight">In flight</span><span><span id="c-inflight">{{.S.Inflight}}</span> / {{.S.Limit}}</span></div>
+        <progress id="p-inflight" aria-labelledby="l-inflight" value="{{.S.Inflight}}" max="{{.S.Limit}}"></progress>
+        <div class="kv"><span id="l-queued">Queued</span><span><span id="c-queued">{{.S.Queued}}</span> / {{.S.QueueCap}}</span></div>
+        <progress id="p-queued" aria-labelledby="l-queued" class="queue" value="{{.S.Queued}}" max="{{or .S.QueueCap 1}}"></progress>
+        <form method="post" action="/capacity">
+          <div class="row">
+            <div class="field"><label for="mc">Max concurrent</label>
+              <input id="mc" type="number" name="maxConcurrent" min="1" max="65536" value="{{.Cfg.Admission.MaxConcurrent}}" required></div>
+            <div class="field"><label for="qs">Queue depth</label>
+              <input id="qs" type="number" name="queueSize" min="0" value="{{.Cfg.Admission.QueueSize}}" required></div>
+            <div class="field"><label for="qt">Wait (ms)</label>
+              <input id="qt" type="number" name="queueTimeoutMs" min="1" value="{{.Cfg.Admission.QueueTimeoutMs}}" required></div>
+          </div>
+          <p class="gap"><button>Apply capacity</button></p>
+        </form>
+        <p class="muted gap">Applies immediately. Lowering the limit lets in-flight requests finish.</p>
+      </section>
+
+      <h2>Inspection</h2>
+      <section class="card">
+        <form method="post" action="/inspection">
+          <label class="check"><input type="checkbox" name="inspectBody" {{if .Cfg.WAF.InspectBody}}checked{{end}}> Inspect request bodies</label>
+          <label class="check"><input type="checkbox" name="inspectResponse" {{if .Cfg.WAF.InspectResponse}}checked{{end}}> Inspect responses</label>
+          <label class="check"><input type="checkbox" name="inspectResponseBody" {{if .Cfg.WAF.InspectResponseBody}}checked{{end}}> Inspect response bodies</label>
+          <button>Save inspection</button>
+        </form>
+        <p class="muted gap">
+          Paranoia {{.Cfg.WAF.ParanoiaLevel}} &middot; anomaly threshold {{.Cfg.WAF.AnomalyThreshold}}.
+          Response body inspection buffers up to {{.Cfg.WAF.MaxResponseBodyBytes}} bytes per reply.
+        </p>
+      </section>
+    </div>
+  </div>
+
+  <h2>Backends</h2>
+  <section class="card">
+    <table>
+      <thead><tr><th>Backend</th><th>Circuit</th></tr></thead>
+      <tbody id="backends">
+        {{range $k, $v := .S.Breakers}}
+        <tr><td><code>{{$k}}</code></td>
+          <td class="{{if eq $v "closed"}}good{{else if eq $v "open"}}bad{{else}}mid{{end}}">{{$v}}</td></tr>
+        {{else}}<tr><td colspan="2" class="muted">No backend traffic yet. Circuits appear here once requests start flowing.</td></tr>{{end}}
+      </tbody>
+    </table>
+  </section>
+
+  <h2>Upstreams</h2>
+  <section class="card">
+    <table>
+      <thead><tr><th>Host</th><th>Targets</th><th>Mode</th><th>Bridge</th><th></th></tr></thead>
+      <tbody>
+        {{range .Cfg.Upstreams}}
+        <tr>
+          <td><code>{{.Host}}</code></td>
+          <td>{{range .Backends}}<div><code>{{.}}</code></div>{{end}}</td>
+          <td>{{if .WAF}}{{.WAF}}{{else}}<span class="muted">global</span>{{end}}</td>
+          <td>{{if .Bypass}}<span class="bad">open</span>{{else}}<span class="muted">closed</span>{{end}}</td>
+          <td><form method="post" action="/upstreams/remove" data-confirm="Remove {{.Host}}?">
+            <input type="hidden" name="host" value="{{.Host}}"><button class="danger" aria-label="Remove {{.Host}}">Remove</button></form></td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    <form class="gap" method="post" action="/upstreams/add">
+      <div class="row">
+        <div class="field"><label for="h">Host</label><input id="h" name="host" placeholder="app.example.com" required></div>
+        <div class="field"><label for="t">Targets, comma separated</label><input id="t" name="target" size="44" placeholder="http://10.0.0.5:3000, http://10.0.0.6:3000" required></div>
+        <button>Add upstream</button>
+      </div>
+    </form>
+    <p class="muted gap">Point a CNAME or A record for the host at this proxy. Routing is by Host header.</p>
+  </section>
+
+  <footer>
+    <span>http <code>{{or .Cfg.Listen.HTTP "off"}}</code></span>
+    <span>https <code>{{or .Cfg.Listen.HTTPS "off"}}</code> (tls {{.Cfg.TLS.Mode}})</span>
+    <span>console <code>{{.Cfg.Listen.Panel}}</code></span>
+    <span>logs <code>{{.Cfg.Logging.Sink}}</code></span>
+    <span>up {{.S.UptimeSeconds}}s</span>
+  </footer>
+
+<script nonce="{{.Nonce}}">
+// Live refresh without a page reload, so a form in progress is not lost. The
+// page is complete without it. Request data is only ever set as text.
+(function () {
+  "use strict";
+  var ids = {
+    total: "m-total", blocked: "m-blocked", blockedResponse: "m-blockedresp", wouldBlock: "m-detect",
+    inflight: "m-inflight", queued: "m-queued", queueRejected: "m-shed", upstreamErrors: "m-upstream",
+    noRoute: "m-noroute", bypassed: "m-bypassed", wafErrors: "m-waferrors", logsDropped: "m-dropped"
+  };
+  var byId = function (id) { return document.getElementById(id); };
+
+  function cell(row, text, cls) {
+    var td = document.createElement("td");
+    if (cls) td.className = cls;
+    [].concat(text).forEach(function (t, _, all) {
+      if (all.length === 1) { td.textContent = t; return; }
+      var div = document.createElement("div");
+      div.textContent = t;
+      td.appendChild(div);
+    });
+    row.appendChild(td);
+    return td;
+  }
+
+  function fill(id, items, build) {
+    if (!items.length) return;
+    byId(id).replaceChildren.apply(byId(id), items.map(function (item) {
+      var tr = document.createElement("tr");
+      build(tr, item);
+      return tr;
+    }));
+  }
+
+  function code(td) {
+    var c = document.createElement("code");
+    c.textContent = td.textContent;
+    td.replaceChildren(c);
+  }
+
+  function paint(s) {
+    if (s.mode !== document.body.dataset.mode || String(s.bridge) !== document.body.dataset.bridge) {
+      location.reload();
+      return;
+    }
+    Object.keys(ids).forEach(function (k) {
+      var el = byId(ids[k]);
+      el.textContent = s[k];
+      if (el.dataset.tone) el.parentNode.classList.toggle(el.dataset.tone, s[k] > 0);
+    });
+    ["inflight", "queued"].forEach(function (k) {
+      byId("c-" + k).textContent = s[k];
+      byId("p-" + k).value = s[k];
+    });
+    var verdicts = s.recentVerdicts || [];
+    byId("vcount").textContent = verdicts.length;
+    if (verdicts.length) {
+      byId("strip").replaceChildren.apply(byId("strip"), verdicts.map(function (v) {
+        var i = document.createElement("i");
+        i.className = v;
+        return i;
+      }));
+    }
+    fill("recent", s.recent || [], function (tr, e) {
+      cell(tr, e.time.slice(11, 19), "nowrap");
+      cell(tr, e.action + " " + e.status, "nowrap " + (e.action === "block" ? "bad" : "mid"));
+      cell(tr, e.clientIp, "nowrap");
+      cell(tr, e.method + " " + e.host + e.path, "wide");
+      cell(tr, e.rules ? e.rules.map(function (r) { return r.id + " " + r.msg; }) : e.ruleMsg, "wide");
+      code(cell(tr, e.requestId));
+    });
+    fill("backends", Object.keys(s.breakers || {}).sort(), function (tr, k) {
+      var state = s.breakers[k];
+      code(cell(tr, k));
+      cell(tr, state, state === "closed" ? "good" : state === "open" ? "bad" : "mid");
+    });
+  }
+
+  document.addEventListener("submit", function (ev) {
+    var q = ev.target.dataset.confirm;
+    if (q && !confirm(q)) ev.preventDefault();
+  });
+  setInterval(function () {
+    fetch("/api/stats", { credentials: "same-origin" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (s) { if (s) paint(s); })
+      .catch(function () { /* keep showing the last good values */ });
+  }, 2000);
+})();
+</script>
+</body>
+</html>

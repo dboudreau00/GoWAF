@@ -1,25 +1,50 @@
 package proxy
 
 import (
+	"net/http"
+	"net/netip"
 	"net/url"
 	"testing"
 
-	"github.com/example/gowafyourself/internal/breaker"
-	"github.com/example/gowafyourself/internal/config"
-	"github.com/example/gowafyourself/internal/metrics"
+	"github.com/dboudreau00/GoWAF/internal/breaker"
+	"github.com/dboudreau00/GoWAF/internal/config"
+	"github.com/dboudreau00/GoWAF/internal/metrics"
 )
 
-func TestStripPort(t *testing.T) {
-	cases := map[string]string{
-		"app.example.com:8080":  "app.example.com",
-		"app.example.com":       "app.example.com",
-		"APP.Example.COM:443":   "app.example.com",
-		"[2001:db8::1]:8443":    "2001:db8::1",
-		"":                      "",
+func TestNormalizeHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"app.example.com:8080": "app.example.com",
+		"app.example.com":      "app.example.com",
+		"APP.Example.COM:443":  "app.example.com",
+		"app.example.com.":     "app.example.com",
+		"[2001:db8::1]:8443":   "2001:db8::1",
+		"":                     "",
+	} {
+		if got := normalizeHost(in); got != want {
+			t.Errorf("normalizeHost(%q) = %q, want %q", in, got, want)
+		}
 	}
-	for in, want := range cases {
-		if got := stripPort(in); got != want {
-			t.Errorf("stripPort(%q) = %q, want %q", in, got, want)
+}
+
+func TestClientIP(t *testing.T) {
+	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("2001:db8::/32")}
+	for _, tc := range []struct{ name, peer, xff, want string }{
+		{"direct client", "203.0.113.5:1000", "1.1.1.1", "203.0.113.5"},
+		{"one trusted hop", "10.0.0.1:1000", "203.0.113.5", "203.0.113.5"},
+		{"two trusted hops", "10.0.0.1:1000", "203.0.113.5, 10.0.0.2", "203.0.113.5"},
+		{"client made up the first entry", "10.0.0.1:1000", "1.1.1.1, 203.0.113.5", "203.0.113.5"},
+		{"junk stops the walk", "10.0.0.1:1000", "203.0.113.5, junk, 10.0.0.2", "10.0.0.2"},
+		{"entry with a port", "10.0.0.1:1000", "203.0.113.5:4711", "203.0.113.5"},
+		{"no header", "10.0.0.1:1000", "", "10.0.0.1"},
+		{"ipv6", "[2001:db8::1]:443", "2606:4700::1", "2606:4700::1"},
+		{"mapped ipv4", "[::ffff:10.0.0.1]:443", "203.0.113.5", "203.0.113.5"},
+	} {
+		r := &http.Request{RemoteAddr: tc.peer, Header: http.Header{}}
+		if tc.xff != "" {
+			r.Header.Set("X-Forwarded-For", tc.xff)
+		}
+		if got, _ := clientIP(r, trusted); got != tc.want {
+			t.Errorf("%s: got %s, want %s", tc.name, got, tc.want)
 		}
 	}
 }

@@ -1,43 +1,45 @@
-// Package logstore provides an asynchronous, non-blocking event log for the
-// data plane. Requests hand events to Log() which never blocks: if the buffer
-// is full the event is dropped and counted, so logging pressure can never stall
-// live traffic. A background goroutine batches events and fans them out to the
-// configured sinks (disk JSONL and/or S3).
+// Package logstore provides an asynchronous event log for the data plane. Log
+// never blocks: if the buffer is full the event is dropped and counted, so
+// logging pressure cannot stall live traffic.
 package logstore
 
 import (
 	"fmt"
-	"os"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/example/gowafyourself/internal/config"
+	"github.com/dboudreau00/GoWAF/internal/config"
+	"github.com/dboudreau00/GoWAF/internal/waf"
 )
 
-// Event is a single access/decision record.
+// Event is a single decision record.
 type Event struct {
-	Time       time.Time `json:"time"`
-	RemoteAddr string    `json:"remoteAddr"`
-	Host       string    `json:"host"`
-	Method     string    `json:"method"`
-	Path       string    `json:"path"`
-	Query      string    `json:"query,omitempty"`
-	UserAgent  string    `json:"userAgent,omitempty"`
-	Action     string    `json:"action"`          // allow|block|detect|queue_rejected|no_route|upstream_error
-	Phase      string    `json:"phase,omitempty"` // request|response (which phase matched)
-	RuleID     int       `json:"ruleId,omitempty"`
-	RuleMsg    string    `json:"ruleMsg,omitempty"`
-	Status     int       `json:"status"`
-	Backend    string    `json:"backend,omitempty"`
-	LatencyMs  int64     `json:"latencyMs,omitempty"`
-	BytesIn    int64     `json:"bytesIn,omitempty"`
-	BytesOut   int64     `json:"bytesOut,omitempty"`
-	WAFMode    string    `json:"wafMode,omitempty"`
+	Time      time.Time   `json:"time"`
+	RequestID string      `json:"requestId"`
+	ClientIP  string      `json:"clientIp"`
+	Host      string      `json:"host"`
+	Method    string      `json:"method"`
+	Path      string      `json:"path"`
+	Query     string      `json:"query,omitempty"` // sensitive values redacted
+	UserAgent string      `json:"userAgent,omitempty"`
+	Action    string      `json:"action"`
+	Phase     string      `json:"phase,omitempty"`  // request|response (where the decision was made)
+	RuleID    int         `json:"ruleId,omitempty"` // the rule that decided
+	RuleMsg   string      `json:"ruleMsg,omitempty"`
+	Rules     []waf.Match `json:"rules,omitempty"` // every rule that contributed
+	Status    int         `json:"status"`
+	Backend   string      `json:"backend,omitempty"`
+	LatencyMs float64     `json:"latencyMs"`
+	BytesIn   int64       `json:"bytesIn,omitempty"`
+	BytesOut  int64       `json:"bytesOut,omitempty"`
+	WAFMode   string      `json:"wafMode,omitempty"`
+	Error     string      `json:"error,omitempty"`
 }
 
-// Sink consumes batches of events. Implementations must be safe for use from
-// the single pipeline goroutine and must not panic.
+// Sink consumes batches of events from the single pipeline goroutine. A sink
+// must not keep evts after Write returns.
 type Sink interface {
 	Write(evts []Event) error
 	Close() error
@@ -51,99 +53,112 @@ type Logger struct {
 	quit    chan struct{}
 	done    chan struct{}
 	once    sync.Once
+
+	recentMu sync.Mutex
+	recent   [recentSize]Event // ring of the latest block and detect decisions
+	recentN  int
 }
+
+const recentSize = 25
 
 // New builds a Logger from configuration, wiring up the requested sinks.
 func New(cfg config.LoggingConfig) (*Logger, error) {
-	var sinks []Sink
-	switch cfg.Sink {
-	case "none":
-		// no sinks; events are still drained and discarded
-	case "stdout":
-		sinks = append(sinks, newStdoutSink())
-	case "disk":
-		d, err := newDiskSink(cfg.DiskPath, cfg.RotateMB)
-		if err != nil {
-			return nil, err
-		}
-		sinks = append(sinks, d)
-	case "s3":
-		s, err := newS3Sink(cfg.S3)
-		if err != nil {
-			return nil, err
-		}
-		sinks = append(sinks, s)
-	case "both":
-		d, err := newDiskSink(cfg.DiskPath, cfg.RotateMB)
-		if err != nil {
-			return nil, err
-		}
-		s, err := newS3Sink(cfg.S3)
-		if err != nil {
-			return nil, err
-		}
-		sinks = append(sinks, d, s)
-	default:
-		return nil, fmt.Errorf("logging: unknown sink %q (want disk|s3|both|stdout|none)", cfg.Sink)
-	}
-
 	l := &Logger{
 		ch:    make(chan Event, cfg.BufferSize),
-		sinks: sinks,
 		flush: time.Duration(cfg.FlushIntervalMs) * time.Millisecond,
 		quit:  make(chan struct{}),
 		done:  make(chan struct{}),
+	}
+	if cfg.Sink == "stdout" {
+		l.sinks = append(l.sinks, stdoutSink{})
+	}
+	if cfg.Sink == "disk" || cfg.Sink == "both" {
+		d, err := newDiskSink(cfg.DiskPath, cfg.RotateMB, cfg.MaxFiles)
+		if err != nil {
+			return nil, err
+		}
+		l.sinks = append(l.sinks, d)
+	}
+	if cfg.Sink == "s3" || cfg.Sink == "both" {
+		s, err := newS3Sink(cfg.S3, l.drop)
+		if err != nil {
+			return nil, err
+		}
+		l.sinks = append(l.sinks, s)
 	}
 	go l.loop()
 	return l, nil
 }
 
-// Log enqueues an event without blocking. If the buffer is full the event is
-// dropped and the dropped counter is incremented.
+// Log enqueues an event without blocking.
 func (l *Logger) Log(e Event) {
+	if e.Action == "block" || e.Action == "detect" {
+		l.recentMu.Lock()
+		l.recent[l.recentN%recentSize] = e
+		l.recentN++
+		l.recentMu.Unlock()
+	}
 	select {
 	case l.ch <- e:
 	default:
-		l.dropped.Add(1)
+		l.drop(1)
 	}
 }
 
-// Dropped returns the number of events dropped due to buffer pressure.
+// Recent returns the latest block and detect decisions, newest first.
+func (l *Logger) Recent() []Event {
+	l.recentMu.Lock()
+	defer l.recentMu.Unlock()
+	out := make([]Event, 0, recentSize)
+	for i := l.recentN - 1; i >= 0 && i >= l.recentN-recentSize; i-- {
+		out = append(out, l.recent[i%recentSize])
+	}
+	return out
+}
+
+func (l *Logger) drop(n int) { l.dropped.Add(int64(n)) }
+
+// Dropped returns the number of events lost to buffer pressure or sink errors.
 func (l *Logger) Dropped() int64 { return l.dropped.Load() }
+
+const maxBatch = 1024
 
 func (l *Logger) loop() {
 	defer close(l.done)
 	ticker := time.NewTicker(l.flush)
 	defer ticker.Stop()
 
-	batch := make([]Event, 0, 512)
+	batch := make([]Event, 0, maxBatch)
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
 		for _, s := range l.sinks {
 			if err := s.Write(batch); err != nil {
-				fmt.Fprintf(os.Stderr, "logstore: sink write error: %v\n", err)
+				l.drop(len(batch))
+				log.Printf("logstore: %d events lost: %v", len(batch), err)
 			}
 		}
 		batch = batch[:0]
+	}
+	add := func(e Event) {
+		batch = append(batch, e)
+		if len(batch) >= maxBatch {
+			flush()
+		}
 	}
 
 	for {
 		select {
 		case e := <-l.ch:
-			batch = append(batch, e)
-			if len(batch) >= 1024 {
-				flush()
-			}
+			add(e)
 		case <-ticker.C:
 			flush()
 		case <-l.quit:
-			// Drain whatever remains, then flush and exit.
 			for {
 				select {
 				case e := <-l.ch:
-					batch = append(batch, e)
+					add(e)
 				default:
 					flush()
 					return
@@ -155,12 +170,15 @@ func (l *Logger) loop() {
 
 // Close stops the pipeline, flushes buffered events, and closes all sinks.
 func (l *Logger) Close() error {
+	var err error
 	l.once.Do(func() {
 		close(l.quit)
 		<-l.done
 		for _, s := range l.sinks {
-			_ = s.Close()
+			if cerr := s.Close(); cerr != nil && err == nil {
+				err = fmt.Errorf("logstore: close: %w", cerr)
+			}
 		}
 	})
-	return nil
+	return err
 }

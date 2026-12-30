@@ -46,18 +46,18 @@ type Metrics struct {
 	startedAt time.Time
 
 	// counters (monotonic)
-	total          atomic.Int64
-	blocked        atomic.Int64
-	blockedResp    atomic.Int64 // response-phase blocks
-	wouldBlock     atomic.Int64 // detect-mode matches
-	queueRejected  atomic.Int64
-	wafErrors      atomic.Int64
-	wafPanics      atomic.Int64
-	upstreamErr    atomic.Int64
-	noRoute        atomic.Int64
-	bypassed       atomic.Int64
-	bytesIn        atomic.Int64
-	bytesOut       atomic.Int64
+	total         atomic.Int64
+	blocked       atomic.Int64
+	blockedResp   atomic.Int64 // response-phase blocks
+	wouldBlock    atomic.Int64 // detect-mode matches
+	queueRejected atomic.Int64
+	wafErrors     atomic.Int64
+	wafPanics     atomic.Int64
+	upstreamErr   atomic.Int64
+	noRoute       atomic.Int64
+	bypassed      atomic.Int64
+	bytesIn       atomic.Int64
+	bytesOut      atomic.Int64
 
 	// gauges (current value)
 	inflight atomic.Int64
@@ -103,6 +103,17 @@ func (m *Metrics) SetBreakerState(backend, state string) {
 	m.mu.Lock()
 	m.breakers[backend] = state
 	m.mu.Unlock()
+}
+
+// RetainBreakers drops the state of every backend that is not in keys.
+func (m *Metrics) RetainBreakers(keys map[string]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k := range m.breakers {
+		if !keys[k] {
+			delete(m.breakers, k)
+		}
+	}
 }
 
 // RecordVerdict appends one request outcome to the rolling window.

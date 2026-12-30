@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -58,6 +60,16 @@ func TestValidateRejectsBadInput(t *testing.T) {
 		{"paranoia too high", func(c *Config) { c.WAF.ParanoiaLevel = 9 }},
 		{"concurrency zero", func(c *Config) { c.Admission.MaxConcurrent = 0 }},
 		{"threshold above one", func(c *Config) { c.Breaker.ErrorThreshold = 1.5 }},
+		{"host with a port", func(c *Config) { c.Upstreams[0].Host = "app.example.com:80" }},
+		{"host with a scheme", func(c *Config) { c.Upstreams[0].Host = "http://app.example.com" }},
+		{"target scheme", func(c *Config) { c.Upstreams[0].Target = "ftp://127.0.0.1" }},
+		{"unknown sink", func(c *Config) { c.Logging.Sink = "kafka" }},
+		{"s3 without a bucket", func(c *Config) { c.Logging.Sink = "s3" }},
+		{"unknown body limit action", func(c *Config) { c.WAF.BodyLimitAction = "truncate" }},
+		{"method that would break out of the directive", func(c *Config) { c.WAF.AllowedMethods = []string{"GET'\""} }},
+		{"redirect without tls", func(c *Config) { c.TLS.RedirectHTTP = true }},
+		{"https listener without tls", func(c *Config) { c.Listen.HTTP, c.Listen.HTTPS = "", ":443" }},
+		{"panel without a user", func(c *Config) { c.Panel.Enabled = true }},
 		{"duplicate hosts", func(c *Config) {
 			c.Upstreams = append(c.Upstreams, UpstreamConfig{
 				Host: "APP.example.com", Target: "http://127.0.0.1:4000"})
@@ -159,50 +171,85 @@ func TestLoadRejectsUnknownFields(t *testing.T) {
 	if _, err := Load(path); err == nil {
 		t.Fatal("a typo'd config key should be reported, not silently ignored")
 	}
-}
-
-func TestManagerHotSwap(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.json")
-	initial := validConfig()
-	if err := Save(path, initial); err != nil {
+	if err := os.WriteFile(path, []byte(strings.Replace(body, `,"nonsense":true`, "", 1)+"{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	m := NewManager(path, initial)
-
-	next := validConfig()
-	next.WAF.Mode = ModeOff
-	if err := m.Set(next); err != nil {
-		t.Fatalf("Set: %v", err)
-	}
-	if m.Get().WAF.Mode != ModeOff {
-		t.Error("Set should swap in the new config")
-	}
-
-	// Set persists, so a Reload from disk must see the same value.
-	if err := m.Reload(); err != nil {
-		t.Fatalf("Reload: %v", err)
-	}
-	if m.Get().WAF.Mode != ModeOff {
-		t.Error("Set should have persisted the change to disk")
+	if _, err := Load(path); err == nil {
+		t.Fatal("data after the document should be reported")
 	}
 }
 
-func TestManagerRejectsInvalidSet(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.json")
-	initial := validConfig()
-	if err := Save(path, initial); err != nil {
+func TestSaveKeepsTheReferenceAndNotTheSecret(t *testing.T) {
+	t.Setenv("TEST_PANEL_PASS", "correct horse battery")
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := validConfig()
+	c.Panel = PanelConfig{Enabled: true, User: "admin", Pass: "env:TEST_PANEL_PASS"}
+	if err := c.Prepare(); err != nil {
 		t.Fatal(err)
 	}
-	m := NewManager(path, initial)
-
-	bad := validConfig()
-	bad.Upstreams = nil
-	if err := m.Set(bad); err == nil {
-		t.Fatal("Set should reject an invalid config")
+	if c.Panel.Password() != "correct horse battery" {
+		t.Fatalf("password resolved to %q", c.Panel.Password())
 	}
-	if len(m.Get().Upstreams) == 0 {
-		t.Fatal("a rejected Set must leave the live config untouched")
+	if err := Save(path, c); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "correct horse") || !strings.Contains(string(b), "env:TEST_PANEL_PASS") {
+		t.Errorf("saved config should hold the reference only: %s", b)
+	}
+	if left, _ := filepath.Glob(path + ".*"); len(left) != 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+}
+
+func TestSecretReferences(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "pass")
+	if err := os.WriteFile(file, []byte("from a mounted file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TEST_SHORT", "short")
+	for ref, want := range map[string]string{
+		"file:" + file:          "from a mounted file",
+		"file:" + file + "nope": "",
+		"env:TEST_UNSET":        "",
+		"env:TEST_SHORT":        "",
+		"env:":                  "",
+		"a literal password":    "",
+		"":                      "",
+	} {
+		c := validConfig()
+		c.Panel = PanelConfig{Enabled: true, User: "admin", Pass: ref}
+		err := c.Prepare()
+		if (err == nil) != (want != "") || c.Panel.Password() != want && want != "" {
+			t.Errorf("%q: got %q, %v", ref, c.Panel.Password(), err)
+		}
+		if err != nil && ref != "" && strings.Contains(err.Error(), "literal password") {
+			t.Errorf("the error repeats the secret: %v", err)
+		}
+	}
+}
+
+func TestTrustedPrefixes(t *testing.T) {
+	got, err := ListenConfig{TrustedProxies: []string{"10.1.2.3/8", "192.0.2.1", "2001:db8::/32"}}.TrustedPrefixes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := fmt.Sprint(got); s != "[10.0.0.0/8 192.0.2.1/32 2001:db8::/32]" {
+		t.Errorf("got %s", s)
+	}
+	if _, err := (ListenConfig{TrustedProxies: []string{"loadbalancer"}}).TrustedPrefixes(); err == nil {
+		t.Error("a hostname should be rejected")
+	}
+}
+
+func TestExampleConfigsAreValid(t *testing.T) {
+	t.Setenv("GOWAF_PANEL_PASS", "only-for-this-test")
+	for _, p := range []string{"../../config.example.json", "../../deploy/config.production.json", "../../deploy/demo/config.json"} {
+		if _, err := Load(p); err != nil {
+			t.Errorf("%s: %v", p, err)
+		}
 	}
 }

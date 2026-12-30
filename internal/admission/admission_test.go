@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/example/gowafyourself/internal/metrics"
+	"github.com/dboudreau00/GoWAF/internal/metrics"
 )
 
 func newTestController(limit, queue, timeoutMs int) *Controller {

@@ -1,11 +1,12 @@
 package breaker
 
 import (
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/example/gowafyourself/internal/config"
-	"github.com/example/gowafyourself/internal/metrics"
+	"github.com/dboudreau00/GoWAF/internal/config"
+	"github.com/dboudreau00/GoWAF/internal/metrics"
 )
 
 func testConfig() config.BreakerConfig {
@@ -74,9 +75,8 @@ func TestIsolatedErrorDoesNotTrip(t *testing.T) {
 	}
 }
 
-// TestHalfOpenProbeCloses is the regression test for the bug the model caught:
-// a successful probe must close the breaker outright, even though the stale
-// pre-cooldown window is still full of failures.
+// A successful probe must close the breaker outright, even though the window
+// from before the cooldown is still full of failures.
 func TestHalfOpenProbeCloses(t *testing.T) {
 	g := newGroup(t, testConfig())
 	for i := 0; i < 10; i++ {
@@ -153,16 +153,100 @@ func TestDisabledAlwaysAllows(t *testing.T) {
 	}
 }
 
-func TestUpdateConfigResetsState(t *testing.T) {
+func TestHalfOpenAllowsOneProbe(t *testing.T) {
 	g := newGroup(t, testConfig())
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		g.Record(backend, false)
 	}
-	if g.State(backend) != "open" {
-		t.Fatal("precondition: breaker should be open")
+	time.Sleep(70 * time.Millisecond)
+	allowed := 0
+	for range 100 {
+		if g.Allow(backend) {
+			allowed++
+		}
+	}
+	if allowed != 1 {
+		t.Fatalf("%d requests reached a backend that is being probed, want 1", allowed)
+	}
+	// A probe that never reports back must not wedge the circuit.
+	time.Sleep(70 * time.Millisecond)
+	if !g.Allow(backend) {
+		t.Fatal("a lost probe should be replaced after another cooldown")
+	}
+}
+
+func TestAbandonedProbeIsRetried(t *testing.T) {
+	g := newGroup(t, testConfig())
+	for range 10 {
+		g.Record(backend, false)
+	}
+	time.Sleep(70 * time.Millisecond)
+	if !g.Allow(backend) {
+		t.Fatal("probe should be permitted")
+	}
+	g.Abandon(backend)
+	if got := g.State(backend); got != "open" {
+		t.Fatalf("state = %q, want open: an abandoned probe proves nothing", got)
+	}
+	if !g.Allow(backend) {
+		t.Fatal("the next request should probe right away")
+	}
+}
+
+func TestAbandonIsNotAFailure(t *testing.T) {
+	g := newGroup(t, testConfig())
+	for range 50 {
+		g.Allow(backend)
+		g.Abandon(backend)
+	}
+	if got := g.State(backend); got != "closed" {
+		t.Fatalf("state = %q, want closed", got)
+	}
+}
+
+func TestUpdateConfig(t *testing.T) {
+	g := newGroup(t, testConfig())
+	for range 10 {
+		g.Record(backend, false)
 	}
 	g.UpdateConfig(testConfig())
-	if got := g.State(backend); got != "closed" {
-		t.Fatalf("state = %q, want closed; reconfiguring should clear breaker state", got)
+	if got := g.State(backend); got != "open" {
+		t.Fatalf("state = %q, want open: an unchanged config must not reset circuits", got)
 	}
+	cfg := testConfig()
+	cfg.WindowSize = 20
+	g.UpdateConfig(cfg)
+	if got := g.State(backend); got != "closed" {
+		t.Fatalf("state = %q, want closed after new settings", got)
+	}
+}
+
+func TestRetainForgetsRemovedBackends(t *testing.T) {
+	m := metrics.New()
+	g := NewGroup(testConfig(), m)
+	g.Record(backend, true)
+	g.Record("http://gone", true)
+	g.Retain(map[string]bool{backend: true})
+	if got := m.Snapshot().Breakers; len(got) != 1 || got[backend] != "closed" {
+		t.Fatalf("breakers = %v, want only %s", got, backend)
+	}
+}
+
+func TestConcurrentUse(t *testing.T) {
+	g := newGroup(t, testConfig())
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for n := range 200 {
+				if g.Allow(backend) {
+					g.Record(backend, n%3 == 0)
+				}
+				cfg := testConfig()
+				cfg.WindowSize = 10 + i
+				g.UpdateConfig(cfg)
+				g.State(backend)
+			}
+		})
+	}
+	wg.Wait()
 }

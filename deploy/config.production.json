@@ -1,0 +1,87 @@
+{
+  "listen": {
+    "http": ":80",
+    "https": ":443",
+    "panel": "127.0.0.1:9000",
+    "trustedProxies": []
+  },
+  "tls": {
+    "mode": "acme",
+    "certFile": "",
+    "keyFile": "",
+    "redirectHttp": true,
+    "acmeEmail": "ops@example.com",
+    "acmeStaging": true,
+    "acmeDirectory": "",
+    "acmeCacheDir": "/var/lib/gowaf/certs"
+  },
+  "timeouts": {
+    "readHeaderMs": 10000,
+    "readBodyMs": 30000,
+    "idleMs": 120000,
+    "upstreamHeaderMs": 60000
+  },
+  "upstreams": [
+    {
+      "host": "app.example.com",
+      "target": "",
+      "targets": ["http://10.0.0.11:8080", "http://10.0.0.12:8080"],
+      "waf": "",
+      "bypass": false
+    }
+  ],
+  "admission": {
+    "maxConcurrent": 256,
+    "queueSize": 512,
+    "queueTimeoutMs": 3000
+  },
+  "breaker": {
+    "enabled": true,
+    "windowSize": 50,
+    "errorThreshold": 0.5,
+    "cooldownMs": 10000,
+    "minRequests": 20
+  },
+  "waf": {
+    "mode": "detect",
+    "inspectBody": true,
+    "maxBodyBytes": 1048576,
+    "maxTextBytes": 131072,
+    "bodyLimitAction": "reject",
+    "inspectResponse": false,
+    "inspectResponseBody": false,
+    "maxResponseBodyBytes": 524288,
+    "outboundAnomalyThreshold": 0,
+    "paranoiaLevel": 1,
+    "anomalyThreshold": 5,
+    "allowedMethods": ["GET", "HEAD", "POST", "OPTIONS", "PUT", "PATCH", "DELETE"],
+    "exclusionsPath": "/etc/gowaf/rules/exclusions.conf",
+    "customRulesPath": "/etc/gowaf/rules/custom.conf",
+    "failOpen": false,
+    "autoBypassOnPanics": 0
+  },
+  "logging": {
+    "sink": "disk",
+    "diskPath": "/var/log/gowaf/events.jsonl",
+    "rotateMB": 100,
+    "maxFiles": 10,
+    "flushIntervalMs": 1000,
+    "bufferSize": 4096,
+    "redactParams": [],
+    "s3": {
+      "bucket": "",
+      "region": "us-east-1",
+      "prefix": "waf-logs/",
+      "accessKeyId": "",
+      "secretAccessKey": "",
+      "endpoint": "",
+      "batchSize": 500,
+      "flushIntervalMs": 5000
+    }
+  },
+  "panel": {
+    "enabled": true,
+    "user": "admin",
+    "pass": "env:GOWAF_PANEL_PASS"
+  }
+}
