@@ -13,7 +13,9 @@ import (
 	"io"
 	"net/http"
 	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/corazawaf/coraza/v3"
@@ -35,7 +37,19 @@ var (
 	ErrBodyTooLarge = errors.New("waf: request body exceeds waf.maxBodyBytes or waf.maxTextBytes")
 	// ErrBusy indicates too many large bodies are waiting for inspection.
 	ErrBusy = errors.New("waf: too many large request bodies at once")
+	// ErrBufferFull indicates waf.maxBufferBytes is used up. Part of the body has
+	// been read, so the request cannot be forwarded.
+	ErrBufferFull = errors.New("waf: no buffer space left for request bodies")
 )
+
+// contentTypes is the CRS default plus the JSON formats that APIs commonly use.
+// Coraza parses every application/*+json body as JSON, so they are inspected.
+var contentTypes = []string{
+	"application/x-www-form-urlencoded", "multipart/form-data", "text/xml", "application/xml",
+	"application/soap+xml", "application/json", "application/vnd.api+json", "application/json-patch+json",
+	"application/merge-patch+json", "application/problem+json", "application/ld+json",
+	"application/cloudevents+json", "application/scim+json", "application/reports+json",
+}
 
 // The rules cost several microseconds of CPU per byte of text, so a handful of
 // large bodies could occupy every core. Bodies above heavyBody share a lane that
@@ -54,6 +68,8 @@ type Engine struct {
 	inspectRespBody bool
 	maxRespBody     int64
 	heavyLane       chan struct{}
+	maxBuffered     int64
+	buffered        atomic.Int64 // request body bytes held by open transactions
 }
 
 // Match is one rule that fired.
@@ -94,6 +110,7 @@ func New(cfg config.WAFConfig) (*Engine, error) {
 		rejectOversized: cfg.BodyLimitAction != config.BodyLimitPartial,
 		inspectRespBody: cfg.InspectResponseBody,
 		maxRespBody:     cfg.MaxResponseBodyBytes,
+		maxBuffered:     cfg.MaxBufferBytes,
 		heavyLane:       make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2)),
 	}, nil
 }
@@ -148,6 +165,9 @@ func buildDirectives(cfg config.WAFConfig) (string, error) {
 		setvar(900200, "allowed_methods=%s", strings.Join(cfg.AllowedMethods, " "))
 	}
 
+	setvar(900220, "allowed_request_content_type=|%s|",
+		strings.Join(append(slices.Clone(contentTypes), cfg.AllowedContentTypes...), "| |"))
+
 	// Host files are inlined: an Include would resolve inside the embedded CRS.
 	if err := inline(&b, "exclusions", cfg.ExclusionsPath); err != nil {
 		return "", err
@@ -162,15 +182,21 @@ func buildDirectives(cfg config.WAFConfig) (string, error) {
 // Tx is a single request/response transaction. Create one per exchange with
 // NewTx and always Close it.
 type Tx struct {
-	tx  types.Transaction // nil until EvaluateRequest
-	eng *Engine
+	tx   types.Transaction // nil until EvaluateRequest
+	eng  *Engine
+	held int64 // body bytes counted in eng.buffered
 }
 
 func (e *Engine) NewTx() *Tx { return &Tx{eng: e} }
 
 // Close releases the transaction.
 func (t *Tx) Close() {
-	if t == nil || t.tx == nil {
+	if t == nil {
+		return
+	}
+	t.eng.buffered.Add(-t.held)
+	t.held = 0
+	if t.tx == nil {
 		return
 	}
 	defer func() { _ = recover() }() // teardown must never take down a request
@@ -259,7 +285,10 @@ func (t *Tx) readBody(r *http.Request) (body []byte, oversized bool, err error) 
 	if ct := r.Header.Values("Content-Type"); len(ct) == 1 && strings.HasPrefix(strings.ToLower(ct[0]), "multipart/form-data") {
 		limit = t.eng.maxReqBody // files are not run through the rules
 	}
-	body, restore, oversized, err := boundedRead(r.Body, r.ContentLength, limit)
+	body, restore, oversized, err := boundedRead(r.Body, t.hold, r.ContentLength, limit)
+	if errors.Is(err, ErrBufferFull) {
+		return nil, false, ErrBufferFull
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: %w", ErrBodyRead, err)
 	}
@@ -268,8 +297,20 @@ func (t *Tx) readBody(r *http.Request) (body []byte, oversized bool, err error) 
 		r.ContentLength = int64(len(body))
 		// Trailers arrive after the body and no rule has seen them.
 		r.Trailer = nil
+		// Lets the request be sent again when a backend turns out to be gone.
+		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	}
 	return body, oversized, nil
+}
+
+// hold counts bytes against the shared buffer until Close. Bytes are counted as
+// they arrive, so announcing a large body reserves nothing.
+func (t *Tx) hold(n int) error {
+	t.held += int64(n)
+	if t.eng.buffered.Add(int64(n)) > t.eng.maxBuffered {
+		return ErrBufferFull
+	}
+	return nil
 }
 
 // EvaluateResponse runs response-phase inspection on the upstream reply and
@@ -293,7 +334,7 @@ func (t *Tx) EvaluateResponse(resp *http.Response) (res Result, err error) {
 
 	// The media type check keeps event streams and downloads from being held back.
 	if t.eng.inspectRespBody && resp.Body != nil && tx.IsResponseBodyProcessable() {
-		body, restore, _, err := boundedRead(resp.Body, resp.ContentLength, t.eng.maxRespBody)
+		body, restore, _, err := boundedRead(resp.Body, nil, resp.ContentLength, t.eng.maxRespBody)
 		if err != nil {
 			return Result{}, fmt.Errorf("%w: %w", ErrBodyRead, err)
 		}
@@ -375,11 +416,11 @@ func recoverTo(res *Result, err *error) {
 
 // boundedRead reads up to limit bytes for inspection and returns a replacement
 // body that still yields the entire stream. sizeHint is the declared length, or
-// negative when unknown.
+// negative when unknown. count, if set, is told of every byte that is kept.
 //
 // A read error is returned as is, and not treated as the end of the body: a
 // client that sends a malformed chunk must not get its request forwarded.
-func boundedRead(rc io.ReadCloser, sizeHint, limit int64) (inspect []byte, restore io.ReadCloser, oversized bool, err error) {
+func boundedRead(rc io.ReadCloser, count func(int) error, sizeHint, limit int64) (inspect []byte, restore io.ReadCloser, oversized bool, err error) {
 	limit = max(limit, 0)
 	var buf bytes.Buffer
 	// Sized from the declared length, capped so that a header alone cannot make
@@ -387,7 +428,11 @@ func boundedRead(rc io.ReadCloser, sizeHint, limit int64) (inspect []byte, resto
 	const maxPrealloc = 64 << 10
 	buf.Grow(int(min(max(sizeHint, 0), limit, maxPrealloc)) + bytes.MinRead)
 
-	n, err := buf.ReadFrom(io.LimitReader(rc, limit+1))
+	var src io.Reader = rc
+	if count != nil {
+		src = countedReader{rc, count}
+	}
+	n, err := buf.ReadFrom(io.LimitReader(src, limit+1))
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -397,6 +442,19 @@ func boundedRead(rc io.ReadCloser, sizeHint, limit int64) (inspect []byte, resto
 	}
 	_ = rc.Close()
 	return data, io.NopCloser(bytes.NewReader(data)), false, nil
+}
+
+type countedReader struct {
+	r     io.Reader
+	count func(int) error
+}
+
+func (c countedReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if cerr := c.count(n); cerr != nil {
+		return n, cerr
+	}
+	return n, err
 }
 
 // joinedBody replays a buffered prefix and closes the stream behind it.

@@ -29,9 +29,9 @@ func inline(b *strings.Builder, what, path string) error {
 // content, so editing one in place and reloading picks up the change.
 func Fingerprint(c config.WAFConfig) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%v %d %d %s\n", c.InspectBody, c.MaxBodyBytes, c.MaxTextBytes, c.BodyLimitAction)
+	fmt.Fprintf(h, "%v %d %d %d %s\n", c.InspectBody, c.MaxBodyBytes, c.MaxTextBytes, c.MaxBufferBytes, c.BodyLimitAction)
 	fmt.Fprintf(h, "%v %d\n", c.InspectResponseBody, c.MaxResponseBodyBytes)
-	fmt.Fprintf(h, "%d %d %d %q\n", c.ParanoiaLevel, c.AnomalyThreshold, c.OutboundAnomalyThreshold, c.AllowedMethods)
+	fmt.Fprintf(h, "%d %d %d %q %q\n", c.ParanoiaLevel, c.AnomalyThreshold, c.OutboundAnomalyThreshold, c.AllowedMethods, c.AllowedContentTypes)
 	for _, path := range []string{c.ExclusionsPath, c.CustomRulesPath} {
 		data, err := os.ReadFile(path)
 		fmt.Fprintf(h, "%q %d %v\n", path, len(data), err)

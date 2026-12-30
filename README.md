@@ -116,23 +116,23 @@ Download the Linux archive for x86-64 or ARM64 from the
 which needs Go or Docker. Then, in that folder:
 
 ```sh
-cp config.example.json config.json   # set your host and backend
+cp config.example.json config.json   # set your backend, and the host name visitors use
 export GOWAF_PANEL_PASS=choose-a-long-password
 ./bin/gowafyourself -config config.json -check
 ./bin/gowafyourself -config config.json
 ```
 
 - [Deployment](docs/DEPLOYMENT.md): systemd, containers, TLS, load balancers, go-live checklist
-- [Tuning](docs/TUNING.md): from detect mode to blocking without false positives
+- [Tuning](docs/TUNING.md): what is blocked out of the box, and how to allow what you need
 - [Configuration](docs/CONFIGURATION.md): every setting
 - [Security policy](SECURITY.md)
 
 ## Limits
 
 A WAF is one layer: it stops known patterns and does not fix the application behind it. GoWAF
-has no rate limiting, does not inspect WebSocket messages, keeps its state per instance, and has a
-single console account. It judges backend health from real traffic only, so a failing backend
-costs some requests before its circuit opens.
+has no rate limiting, does not inspect WebSocket messages, does not speak gRPC, keeps its state per
+instance, and has a single console account. It learns that a backend is unhealthy from real
+traffic. One that refuses connections costs no requests, because they go to the next backend.
 
 ## License
 

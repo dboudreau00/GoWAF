@@ -675,3 +675,60 @@ func BenchmarkProxyGET(b *testing.B) {
 		})
 	}
 }
+
+// A backend that is down should cost no visitor anything while another is up.
+func TestFailover(t *testing.T) {
+	t.Parallel()
+	dead, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead.Close() // refuses connections from now on
+	r := newRig(t, func(w http.ResponseWriter, q *http.Request) {
+		b, _ := io.ReadAll(q.Body)
+		fmt.Fprintf(w, "%s %s %s host=%s", q.Method, q.URL, b, q.Host)
+	}, func(c *config.Config) {
+		c.Upstreams[0].Targets = []string{"http://" + dead.Addr().String() + "/base", c.Upstreams[0].Target + "/base"}
+	})
+	for range 30 {
+		if s, body := r.send("GET", "/a%2Fb?x=1", "", ""); s != 200 || body != "GET /base/a%2Fb?x=1  host="+testHost {
+			t.Fatalf("GET: %d %q", s, body)
+		}
+		if s, body := r.send("POST", "/c", form, "k=v"); s != 200 || body != "POST /base/c k=v host="+testHost {
+			t.Fatalf("POST: %d %q", s, body)
+		}
+	}
+	for _, e := range r.events() {
+		if strings.Contains(e.Backend, dead.Addr().String()) {
+			t.Fatalf("logged the backend that did not answer: %+v", e)
+		}
+	}
+	if s := r.breaker.State("http://" + dead.Addr().String()); s != "open" {
+		t.Errorf("circuit of the dead backend is %s, want open", s)
+	}
+}
+
+func TestFailoverEndsWhenNothingIsLeft(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, okBackend, func(c *config.Config) {
+		c.Upstreams[0].Targets = []string{"http://127.0.0.1:1", "http://127.0.0.1:2"}
+	})
+	r.wantStatus(502, "POST", "/", form, "k=v")
+}
+
+func TestFullBodyBufferShedsInEveryMode(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{config.ModeBlock, config.ModeDetect} {
+		r := newRig(t, okBackend, func(c *config.Config) {
+			c.WAF.Mode, c.WAF.MaxBodyBytes, c.WAF.MaxBufferBytes, c.Timeouts.ReadBodyMs = mode, 4096, 4096, 3000
+		})
+		c := r.dial()
+		defer c.Close()
+		_, _ = io.WriteString(c, strings.ReplaceAll("POST / HTTP/1.1\n"+rawHeaders+"Content-Type: "+form+"\nContent-Length: 4000\n\na=", "\n", "\r\n")+strings.Repeat("a", 3900))
+		waitFor(t, "the first body to arrive", func() bool {
+			s, _ := r.send("POST", "/", form, "k="+strings.Repeat("v", 1000))
+			return s == http.StatusServiceUnavailable
+		})
+		r.wantStatus(200, "GET", "/", "", "")
+	}
+}

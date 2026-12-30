@@ -109,17 +109,37 @@ func TestDiskSinkRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = d.Close() }()
+	write := func(after string) {
+		t.Helper()
+		if err := d.Write([]Event{{}}); err != nil {
+			t.Fatalf("after %s: %v", after, err)
+		}
+	}
+	write("opening")
 	d.f.Close()
-	if err := d.Write([]Event{{}}); err == nil {
-		t.Fatal("writing to a closed file should fail")
-	}
+	write("the file was closed")
+	d.f.Close()
 	d.f = nil // what a failed rotation leaves behind
-	if err := d.Write([]Event{{}}); err != nil {
-		t.Fatalf("the sink should reopen its file: %v", err)
+	write("a failed rotation")
+	if n := countLines(t, path); n != 3 {
+		t.Errorf("%d lines, want 3", n)
 	}
-	_ = d.Close()
+
+	// What external log rotation does, by emptying the file or by moving it.
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	write("the file was emptied")
+	if n := countLines(t, path); n != 1 || d.size > 1000 {
+		t.Errorf("%d lines and size %d after the file was emptied", n, d.size)
+	}
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Skipf("this system does not allow moving an open file: %v", err)
+	}
+	write("the file was moved")
 	if n := countLines(t, path); n != 1 {
-		t.Errorf("%d lines, want 1", n)
+		t.Errorf("%d lines at the original path, want 1", n)
 	}
 }
 

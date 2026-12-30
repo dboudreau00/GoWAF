@@ -50,6 +50,32 @@ the running rules stay active.
 
 Then switch to `block`. You can do it one host at a time with `waf` on each upstream.
 
+## What is blocked out of the box
+
+These are harmless in many applications and blocked by the default rules. The first group needs a
+decision from you, because GoWAF cannot know what your application accepts.
+
+| Request | Rule | What to do |
+|---|---|---|
+| `text/plain`, `application/graphql`, `application/x-ndjson`, images or files sent as the raw body | 920420 | add the type to `allowedContentTypes` |
+| gRPC | 920420, 920270 | set `waf` to `off` for that host |
+| Compressed request bodies, `X-HTTP-Method-Override` | 920450 | exclude 920450 on the path. A compressed body is not inspected |
+| Paths that end in `.log`, `.sql`, `.bak` and similar | 920440 | exclude 920440 on the path |
+
+The second group contains text that looks like an attack. `rules/exclusions.conf` has a tested
+example for most of them.
+
+| Request | Rule |
+|---|---|
+| Passwords such as `x'--;#$(9)` | 932130 |
+| HTML from a rich text editor | 941xxx |
+| GraphQL queries | 942190 |
+| Text with shell or SQL code in it, such as Markdown | 932xxx |
+| A return URL with an IP address, `?next=http://10.0.0.5/` | 931100 |
+
+`rules/custom.conf` also blocks requests without a `User-Agent`. Remove rules 150002 and 150003 if
+your own scripts do not send one.
+
 ## Raise the paranoia level
 
 Level 2 blocks noticeably more and needs real tuning: in the

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -35,8 +36,9 @@ func main() {
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
-	var err error
+	err := enterConfigDir(configPath)
 	switch {
+	case err != nil && !*showVersion:
 	case *showVersion:
 		fmt.Println("gowafyourself", version)
 	case *checkOnly:
@@ -49,6 +51,23 @@ func main() {
 	if err != nil {
 		log.Fatalf("gowafyourself: %v", err)
 	}
+}
+
+// enterConfigDir moves to the config file's folder, so that relative paths in it
+// work wherever the program is started from.
+func enterConfigDir(path *string) error {
+	if _, err := os.Stat(*path); err != nil {
+		return fmt.Errorf("config: %w", err) // names the full path, which is lost below
+	}
+	dir, name := filepath.Split(*path)
+	if dir == "" {
+		return nil
+	}
+	if err := os.Chdir(dir); err != nil {
+		return err
+	}
+	*path = name
+	return nil
 }
 
 // check compiles everything a start would, so a bad deploy fails early.
@@ -199,6 +218,18 @@ func (a *app) listen(cfg *config.Config) (servers []*server, err error) {
 			}
 		}
 	}()
+	healthy := func(h http.Handler) http.Handler {
+		if cfg.Listen.HealthPath == "" {
+			return h
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != cfg.Listen.HealthPath {
+				h.ServeHTTP(w, r)
+				return
+			}
+			_, _ = w.Write([]byte("ok\n"))
+		})
+	}
 	add := func(name, addr string, h http.Handler) (*server, error) {
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
@@ -222,12 +253,12 @@ func (a *app) listen(cfg *config.Config) (servers []*server, err error) {
 		if a.certs != nil {
 			h = a.certs.wrapHTTP(h)
 		}
-		if _, err := add("http", cfg.Listen.HTTP, h); err != nil {
+		if _, err := add("http", cfg.Listen.HTTP, healthy(h)); err != nil {
 			return servers, err
 		}
 	}
 	if a.certs != nil {
-		s, err := add("https", cfg.Listen.HTTPS, a.dp)
+		s, err := add("https", cfg.Listen.HTTPS, healthy(a.dp))
 		if err != nil {
 			return servers, err
 		}

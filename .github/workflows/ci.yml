@@ -35,6 +35,32 @@ jobs:
           GOWAF_PANEL_PASS: only-used-in-ci
       - run: sh build.sh release
 
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - run: make test
+      - name: Run the released build
+        run: |
+          VERSION=ci ./build.sh release
+          tar -xzf dist/gowafyourself-ci-linux-arm64.tar.gz
+          cd gowafyourself-ci-linux-arm64
+          cp config.example.json config.json
+          ./bin/gowafyourself -version
+          ./bin/gowafyourself -config config.json -check
+          ./bin/gowafyourself -config config.json &
+          sleep 3
+          ./bin/gowafyourself -config config.json -healthcheck
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'http://localhost:8080/?q=%3Cscript%3Ealert(1)%3C/script%3E')" = 403
+        env:
+          GOWAF_PANEL_PASS: only-used-in-ci
+
   demo:
     runs-on: ubuntu-latest
     timeout-minutes: 15

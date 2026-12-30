@@ -67,6 +67,9 @@ func TestValidateRejectsBadInput(t *testing.T) {
 		{"s3 without a bucket", func(c *Config) { c.Logging.Sink = "s3" }},
 		{"unknown body limit action", func(c *Config) { c.WAF.BodyLimitAction = "truncate" }},
 		{"method that would break out of the directive", func(c *Config) { c.WAF.AllowedMethods = []string{"GET'\""} }},
+		{"health path without a slash", func(c *Config) { c.Listen.HealthPath = "healthz" }},
+		{"content type that would break out of the directive", func(c *Config) { c.WAF.AllowedContentTypes = []string{"text/plain|'\""} }},
+		{"buffer smaller than one body", func(c *Config) { c.WAF.MaxBufferBytes = 1 }},
 		{"redirect without tls", func(c *Config) { c.TLS.RedirectHTTP = true }},
 		{"https listener without tls", func(c *Config) { c.Listen.HTTP, c.Listen.HTTPS = "", ":443" }},
 		{"panel without a user", func(c *Config) { c.Panel.Enabled = true }},
@@ -251,5 +254,32 @@ func TestExampleConfigsAreValid(t *testing.T) {
 		if _, err := Load(p); err != nil {
 			t.Errorf("%s: %v", p, err)
 		}
+	}
+}
+
+// A short config must not be a less safe one.
+func TestLeftOutSettingsStayOn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	load := func(extra string) *Config {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(`{"upstreams":[{"host":"a","target":"http://b"}]`+extra+`}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	for _, extra := range []string{"", `,"waf":{"mode":"block"},"breaker":{},"logging":{"sink":"disk"}`} {
+		c := load(extra)
+		if !c.WAF.InspectBody || !c.Breaker.Enabled || c.Logging.RotateMB == 0 || c.Logging.MaxFiles == 0 {
+			t.Errorf("%q: inspectBody=%v breaker=%v rotateMB=%d maxFiles=%d", extra,
+				c.WAF.InspectBody, c.Breaker.Enabled, c.Logging.RotateMB, c.Logging.MaxFiles)
+		}
+	}
+	c := load(`,"waf":{"inspectBody":false},"breaker":{"enabled":false},"logging":{"rotateMB":0,"maxFiles":0}`)
+	if c.WAF.InspectBody || c.Breaker.Enabled || c.Logging.RotateMB != 0 || c.Logging.MaxFiles != 0 {
+		t.Error("an explicit choice should be kept")
 	}
 }

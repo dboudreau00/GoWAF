@@ -129,6 +129,7 @@ func (l *Logger) loop() {
 	defer ticker.Stop()
 
 	batch := make([]Event, 0, maxBatch)
+	var warned time.Time
 	flush := func() {
 		if len(batch) == 0 {
 			return
@@ -136,7 +137,12 @@ func (l *Logger) loop() {
 		for _, s := range l.sinks {
 			if err := s.Write(batch); err != nil {
 				l.drop(len(batch))
-				log.Printf("logstore: %d events lost: %v", len(batch), err)
+				// Once a minute, so a full disk is not filled further by the
+				// complaints about it.
+				if time.Since(warned) > time.Minute {
+					warned = time.Now()
+					log.Printf("logstore: events lost, %d since startup: %v", l.Dropped(), err)
+				}
 			}
 		}
 		batch = batch[:0]

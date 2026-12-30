@@ -3,7 +3,8 @@
     "http": ":80",
     "https": ":443",
     "panel": "127.0.0.1:9000",
-    "trustedProxies": []
+    "trustedProxies": [],
+    "healthPath": ""
   },
   "tls": {
     "mode": "acme",
@@ -48,6 +49,7 @@
     "inspectBody": true,
     "maxBodyBytes": 1048576,
     "maxTextBytes": 131072,
+    "maxBufferBytes": 134217728,
     "bodyLimitAction": "reject",
     "inspectResponse": false,
     "inspectResponseBody": false,
@@ -56,6 +58,7 @@
     "paranoiaLevel": 1,
     "anomalyThreshold": 5,
     "allowedMethods": ["GET", "HEAD", "POST", "OPTIONS", "PUT", "PATCH", "DELETE"],
+    "allowedContentTypes": [],
     "exclusionsPath": "/etc/gowaf/rules/exclusions.conf",
     "customRulesPath": "/etc/gowaf/rules/custom.conf",
     "failOpen": false,
@@ -64,8 +67,8 @@
   "logging": {
     "sink": "disk",
     "diskPath": "/var/log/gowaf/events.jsonl",
-    "rotateMB": 100,
-    "maxFiles": 10,
+    "rotateMB": 50,
+    "maxFiles": 5,
     "flushIntervalMs": 1000,
     "bufferSize": 4096,
     "redactParams": [],
