@@ -1,0 +1,43 @@
+# Demo: GoWAF in front of OWASP Juice Shop, a shop that is vulnerable on purpose.
+#
+#   GOWAF_PANEL_PASS=choose-a-password docker compose up --build
+#
+# Shop    http://localhost:8080
+# Console http://localhost:9000 (user: admin)
+name: gowaf-demo
+
+services:
+  gowaf:
+    build:
+      context: .
+      target: demo
+    environment:
+      GOWAF_PANEL_PASS: ${GOWAF_PANEL_PASS:?set it to a password of at least 12 characters}
+      GOMEMLIMIT: 400MiB
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - config:/etc/gowaf
+    networks: [edge, backend]
+    depends_on: [shop]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    restart: unless-stopped
+
+  # Reachable through the WAF only.
+  shop:
+    image: bkimminich/juice-shop:v20.5.0
+    networks: [backend]
+    restart: unless-stopped
+
+networks:
+  edge:
+  backend:
+    internal: true
+
+volumes:
+  config:

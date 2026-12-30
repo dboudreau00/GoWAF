@@ -1,52 +1,46 @@
 BINARY  := gowafyourself
-PKG     := ./cmd/gowafyourself
-VERSION ?= dev
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+CONFIG  ?= config.json
 
-.PHONY: all deps build test vet fmt run check validate mockup docker clean
+.PHONY: all build test race vet vuln bench run check demo docker clean
 
-all: build
+all: vet test build
 
-## deps: resolve modules and generate go.sum (needs network)
-deps:
-	go mod tidy
+## build: compile a static binary into ./bin
+build:
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/$(BINARY) ./cmd/$(BINARY)
 
-## build: compile the binary into ./bin
-build: deps
-	mkdir -p bin
-	go build -ldflags "-X main.version=$(VERSION)" -o bin/$(BINARY) $(PKG)
-
-## test: run the Go unit tests
+## test: run every test. race adds the race detector and needs a C compiler
 test:
-	go test ./... -race -count=1
+	go test ./...
 
-## vet / fmt: standard hygiene
+race:
+	go test -race ./...
+
 vet:
+	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "run gofmt -w ."; exit 1; }
 	go vet ./...
 
-fmt:
-	go fmt ./...
+## vuln: check dependencies against the Go vulnerability database
+vuln:
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
-## run: build and run against config.json (override with CONFIG=path)
-CONFIG ?= config.json
+bench:
+	go test ./internal/proxy -run '^$$' -bench .
+
 run: build
 	./bin/$(BINARY) -config $(CONFIG)
 
-## check: validate config + compile the rule set, then exit (good for CI)
+## check: validate the config and compile the rules, then exit
 check: build
 	./bin/$(BINARY) -config $(CONFIG) -check
 
-## validate: run the standalone concurrency-logic model (no Go toolchain needed)
-validate:
-	python3 validate_concurrency.py
+## demo: GoWAF in front of OWASP Juice Shop, on http://localhost:8080
+demo:
+	docker compose up --build
 
-## mockup: regenerate the console design mockups (SVG) and screenshots (PNG)
-mockup:
-	python3 docs/gen_mockup.py
-	python3 docs/rasterize.py
-
-## docker: build the container image
 docker:
-	docker build -t $(BINARY):$(VERSION) .
+	docker build --pull --build-arg VERSION=$(VERSION) -t $(BINARY):$(VERSION) .
 
 clean:
 	rm -rf bin

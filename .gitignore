@@ -1,5 +1,9 @@
-bin/
-logs/
-certs/
-config.json
+/bin/
+/logs/
+/certs/
+/config.json
+*.env
 *.tmp
+*.test
+*.exe
+coverage.out
