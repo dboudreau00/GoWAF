@@ -13,6 +13,7 @@ func testConfig() config.BreakerConfig {
 	return config.BreakerConfig{
 		Enabled:        true,
 		WindowSize:     10,
+		WindowMs:       60_000,
 		ErrorThreshold: 0.5,
 		CooldownMs:     50,
 		MinRequests:    5,
@@ -197,7 +198,7 @@ func TestConcurrentUse(t *testing.T) {
 // pass the time in, so a slow machine cannot change their outcome.
 func tripped(t *testing.T) (b *breaker, probeAt time.Time) {
 	t.Helper()
-	b = newBreaker(10, 0.5, 5, time.Minute)
+	b = newBreaker(10, time.Minute, 0.5, 5, time.Minute)
 	now := time.Now()
 	for range 10 {
 		b.record(false, now)
@@ -206,6 +207,34 @@ func tripped(t *testing.T) (b *breaker, probeAt time.Time) {
 		t.Fatal("precondition: the breaker should be open and cooling down")
 	}
 	return b, now.Add(time.Minute)
+}
+
+// A backend that failed while it restarted, and works again, must stay in use.
+func TestRecoveredBackendIsNotPunished(t *testing.T) {
+	b := newBreaker(50, 30*time.Second, 0.5, 20, time.Minute)
+	now := time.Now()
+	for range 11 {
+		b.record(false, now)
+	}
+	for i := range 40 {
+		if got := b.record(true, now); got != Closed {
+			t.Fatalf("the circuit opened on success %d", i+1)
+		}
+	}
+
+	b = newBreaker(50, 30*time.Second, 0.5, 20, time.Minute)
+	for range 19 {
+		b.record(false, now)
+	}
+	if got := b.record(false, now.Add(31*time.Second)); got != Closed {
+		t.Fatal("one new failure opened the circuit on the strength of old ones")
+	}
+	for range 19 {
+		b.record(false, now.Add(32*time.Second))
+	}
+	if got := b.currentState(); got != Open {
+		t.Fatalf("state = %v, want open after 20 recent failures", got)
+	}
 }
 
 func TestHalfOpenFailureReopens(t *testing.T) {

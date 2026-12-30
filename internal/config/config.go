@@ -92,7 +92,8 @@ type AdmissionConfig struct {
 
 type BreakerConfig struct {
 	Enabled        bool    `json:"enabled"`
-	WindowSize     int     `json:"windowSize"`     // rolling sample count per backend
+	WindowSize     int     `json:"windowSize"`     // most recent outcomes considered per backend
+	WindowMs       int     `json:"windowMs"`       // outcomes older than this are ignored
 	ErrorThreshold float64 `json:"errorThreshold"` // 0..1; trip when error ratio exceeds this
 	CooldownMs     int     `json:"cooldownMs"`     // open duration before a half-open probe
 	MinRequests    int     `json:"minRequests"`    // min samples before the breaker may trip
@@ -248,6 +249,7 @@ func (c *Config) applyDefaults() {
 	defaultInt(&c.Admission.QueueTimeoutMs, 3000)
 
 	defaultInt(&c.Breaker.WindowSize, 50)
+	defaultInt(&c.Breaker.WindowMs, 30_000)
 	if c.Breaker.ErrorThreshold <= 0 {
 		c.Breaker.ErrorThreshold = 0.5
 	}

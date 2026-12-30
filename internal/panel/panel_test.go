@@ -185,6 +185,45 @@ func TestHostileRequestDataIsEscaped(t *testing.T) {
 	}
 }
 
+func TestConsoleSnapshotAndFallback(t *testing.T) {
+	f := newFixture(t)
+	const path = "/customer/</script><script>bad()</script>"
+	f.logger.Log(logstore.Event{
+		Action: "detect", RequestID: "reference-1", Status: 200, Path: path,
+		Rules: []waf.Match{{ID: 123456, Msg: "a & b"}, {ID: 654321, Msg: "another rule"}},
+	})
+	w := f.get("/")
+	if w.Code != http.StatusOK {
+		t.Fatalf("render: %d %s", w.Code, w.Body.String())
+	}
+	page := w.Body.String()
+	if strings.Contains(page, path) || strings.Contains(page, password) {
+		t.Fatal("console exposed unescaped request data or credentials")
+	}
+
+	// The initial data must have the same JSON shape as the live endpoint.
+	_, script, found := strings.Cut(page, "const initial = ")
+	if !found {
+		t.Fatal("missing initial snapshot")
+	}
+	var snapshot stats
+	if err := json.NewDecoder(strings.NewReader(script)).Decode(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Recent) != 1 || snapshot.Recent[0].Path != path || len(snapshot.Recent[0].Rules) != 2 {
+		t.Errorf("initial matches = %+v", snapshot.Recent)
+	}
+
+	// Without JavaScript, operators still need the reference and contributing rules.
+	_, fallback, _ := strings.Cut(page, `id="matches"`)
+	fallback, _, _ = strings.Cut(fallback, "</noscript>")
+	for _, want := range []string{"reference-1", "123456", "654321", "a &amp; b"} {
+		if !strings.Contains(fallback, want) {
+			t.Errorf("fallback is missing %q", want)
+		}
+	}
+}
+
 func TestEdits(t *testing.T) {
 	f := newFixture(t)
 	f.post("/capacity", url.Values{"maxConcurrent": {"42"}, "queueSize": {"0"}, "queueTimeoutMs": {"1500"}})

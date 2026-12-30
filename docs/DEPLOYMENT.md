@@ -11,7 +11,8 @@
 
 ## Linux with systemd
 
-Build with `make build`, then, from the repository:
+Unpack an archive from the [releases](https://github.com/dboudreau00/GoWAF/releases), or
+build with `./build.sh`. Then, from that folder:
 
 ```sh
 sudo useradd --system --home-dir /var/lib/gowaf --shell /usr/sbin/nologin gowaf

@@ -46,6 +46,16 @@ expect 200 "product search" "$SHOP/rest/products/search?q=apple"
 expect 401 "wrong password, answered by the shop" -H 'Content-Type: application/json' \
     -d '{"email":"alice@example.com","password":"wrong-password"}' "$SHOP/rest/user/login"
 
+# The shop refused connections while it started. That must not count against it now.
+n=0
+while [ "$n" -lt 60 ] && [ "$(status "$SHOP/rest/languages")" = 200 ]; do n=$((n + 1)); done
+if [ "$n" = 60 ]; then
+    echo "ok    200  60 more requests in a row"
+else
+    echo "FAIL       a healthy backend was dropped after $n requests"
+    failed=1
+fi
+
 bridge true
 login 200 "SQL injection logs in as admin, bridge open"
 search 200 "SQL injection dumps the users table, bridge open"

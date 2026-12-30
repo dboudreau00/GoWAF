@@ -6,7 +6,7 @@ A Web Application Firewall that runs as a reverse proxy. One static Go binary in
 traffic with the [OWASP Core Rule Set](https://coreruleset.org/), balances load across
 healthy backends, sheds what it cannot carry, and is run from a live console.
 
-![The console while a scanner is probing the site](docs/images/console-attack.png)
+![The console while a scanner is probing the site](docs/images/overview.png)
 
 *Real capture, in front of OWASP Juice Shop during a scripted scan. One backend is down on
 purpose, so its circuit is open.*
@@ -74,7 +74,7 @@ Each of these was wrong in the first version, and has a regression test now.
 | Padding pushed an attack past the inspected part of the body | Oversized bodies get a 413 |
 | Turning off body inspection also turned off the SQL injection rules for URLs | The CRS body phase always runs |
 | A form on any website could switch the WAF off through the operator's saved login | The console refuses cross-origin requests |
-| One client that kept hanging up could trip the breaker for everyone | Only the backend's own failures count |
+| Clients hanging up, one URL that crashes, or a backend restart could take a healthy site offline | The breaker counts only recent signs that the backend itself is down |
 | Stalled uploads held every slot forever | Uploads have a deadline |
 
 An engine failure blocks the request unless `failOpen` is set, `X-Forwarded-For` is believed
@@ -83,32 +83,37 @@ only from `trustedProxies`, and passwords in the config file are refused in favo
 
 ## The console
 
-Each match shows every rule that contributed and the reference the client was given, so a
-customer's report leads straight to the request.
+**Overview** shows one bar per request, newest on the right, with counters since startup.
+**Match log** searches the latest blocked and detected requests. Select one to see every rule
+that contributed and the reference the client was given, so a customer's report leads
+straight to the request.
 
-![Recent matches with their rules and references](docs/images/matches.png)
+![A blocked request with its rules. The attacker's HTML is shown as text](docs/images/match-detail.png)
 
-Mode, bypass, capacity and inspection apply at once, without dropping a connection.
+**Upstreams** manages routes and shows each backend's circuit. **Controls** changes the mode,
+bypass, capacity and inspection without dropping a connection.
 
-![Live controls](docs/images/controls.png)
+![Controls](docs/images/console-controls.png)
 
 <details>
 <summary>More captures</summary>
 
-![One tick per request: a scan shows up as a shape](docs/images/decisions.png)
-![The console with normal traffic](docs/images/console.png)
+![Upstreams, with one backend down](docs/images/upstreams.png)
+![The overview on a phone](docs/images/phone.png)
 
 </details>
 
 ## Run it
 
-Needs Go 1.26 or newer. `go.mod` names the patched toolchain, which Go fetches by itself.
+Download the Linux archive for x86-64 or ARM64 from the
+[releases](https://github.com/dboudreau00/GoWAF/releases), or build it with `./build.sh`,
+which needs Go or Docker. Then, in that folder:
 
 ```sh
-make build
 cp config.example.json config.json   # set your host and backend
 export GOWAF_PANEL_PASS=choose-a-long-password
-make check && ./bin/gowafyourself -config config.json
+./bin/gowafyourself -config config.json -check
+./bin/gowafyourself -config config.json
 ```
 
 - [Deployment](docs/DEPLOYMENT.md): systemd, containers, TLS, load balancers, go-live checklist
@@ -119,8 +124,9 @@ make check && ./bin/gowafyourself -config config.json
 ## Limits
 
 A WAF is one layer: it stops known patterns and does not fix the application behind it. GoWAF
-has no rate limiting, does not inspect WebSocket messages, keeps its state per instance, judges
-backend health from real traffic only, and has a single console account.
+has no rate limiting, does not inspect WebSocket messages, keeps its state per instance, and has a
+single console account. It judges backend health from real traffic only, so a failing backend
+costs some requests before its circuit opens.
 
 ## License
 

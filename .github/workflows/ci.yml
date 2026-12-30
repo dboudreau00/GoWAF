@@ -33,6 +33,7 @@ jobs:
           make check
         env:
           GOWAF_PANEL_PASS: only-used-in-ci
+      - run: sh build.sh release
 
   demo:
     runs-on: ubuntu-latest

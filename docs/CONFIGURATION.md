@@ -22,7 +22,9 @@ Changes apply on `SIGHUP`. `listen` (except `trustedProxies`), `tls`, `logging` 
 | | `waf` | `block`, `detect` or `off`. Empty follows `waf.mode`. |
 | | `bypass` | Skip the WAF for this host. |
 | `admission` | `maxConcurrent`, `queueSize`, `queueTimeoutMs` | |
-| `breaker` | `enabled`, `windowSize`, `errorThreshold`, `minRequests`, `cooldownMs` | |
+| `breaker` | `enabled`, `errorThreshold`, `minRequests` | Open a circuit when this share of recent requests fails. Connection errors, timeouts and 502, 503 and 504 count. A 500 does not. |
+| | `windowSize`, `windowMs` | What counts as recent: this many requests, no older than this. |
+| | `cooldownMs` | How long a circuit stays open before a probe. |
 | `waf` | `mode` | `block`, `detect` or `off`. |
 | | `paranoiaLevel`, `anomalyThreshold`, `outboundAnomalyThreshold` | See [TUNING.md](TUNING.md). |
 | | `allowedMethods` | Empty means the CRS default: GET, HEAD, POST, OPTIONS. |
