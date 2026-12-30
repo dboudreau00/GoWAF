@@ -339,7 +339,7 @@ func TestFailingBackendTripsTheBreaker(t *testing.T) {
 	var hits atomic.Int64
 	r := newRig(t, func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
-		w.WriteHeader(500)
+		w.WriteHeader(http.StatusServiceUnavailable)
 	}, func(c *config.Config) { c.Breaker.MinRequests = 5 })
 	for range 20 {
 		r.send("GET", "/", "", "")
@@ -348,6 +348,20 @@ func TestFailingBackendTripsTheBreaker(t *testing.T) {
 		t.Errorf("a failing backend received %d requests, want 5 before the circuit opened", n)
 	}
 	r.wantStatus(502, "GET", "/", "", "")
+}
+
+// Otherwise one URL that crashes would be enough to take a site offline.
+func TestApplicationErrorsDoNotTripTheBreaker(t *testing.T) {
+	t.Parallel()
+	r := newRig(t, func(w http.ResponseWriter, q *http.Request) {
+		if q.URL.Path == "/crash" {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}, func(c *config.Config) { c.Breaker.MinRequests = 5 })
+	for range 60 {
+		r.send("GET", "/crash", "", "")
+	}
+	r.wantStatus(200, "GET", "/", "", "")
 }
 
 func TestHungBackendTimesOut(t *testing.T) {

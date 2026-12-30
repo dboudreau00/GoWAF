@@ -33,26 +33,26 @@ func (s State) String() string {
 
 type breaker struct {
 	mu        sync.Mutex
-	ring      []uint8 // 0=ok, 1=fail
+	ring      []sample
 	idx       int
-	filled    int
-	fails     int
 	state     State
 	openedAt  time.Time
 	probedAt  time.Time
-	size      int
+	window    time.Duration
 	threshold float64
 	minReq    int
 	cooldown  time.Duration
 }
 
-func newBreaker(size int, threshold float64, minReq int, cooldown time.Duration) *breaker {
-	if size < 1 {
-		size = 1
-	}
+type sample struct {
+	at     time.Time // zero while the slot is unused
+	failed bool
+}
+
+func newBreaker(size int, window time.Duration, threshold float64, minReq int, cooldown time.Duration) *breaker {
 	return &breaker{
-		ring:      make([]uint8, size),
-		size:      size,
+		ring:      make([]sample, max(size, 1)),
+		window:    window,
 		threshold: threshold,
 		minReq:    minReq,
 		cooldown:  cooldown,
@@ -99,44 +99,40 @@ func (b *breaker) record(ok bool, now time.Time) State {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	var v uint8
-	if !ok {
-		v = 1
-	}
-	b.fails += int(v) - int(b.ring[b.idx])
-	b.ring[b.idx] = v
-	b.idx = (b.idx + 1) % b.size
-	if b.filled < b.size {
-		b.filled++
-	}
+	b.ring[b.idx] = sample{at: now, failed: !ok}
+	b.idx = (b.idx + 1) % len(b.ring)
 
-	// A probe is decisive on its own: the window from before the cooldown must
-	// not outvote it.
-	if b.state == HalfOpen {
-		if ok {
-			b.reset()
-			b.state = Closed
-		} else {
-			b.state = Open
-			b.openedAt = now
-		}
-		return b.state
-	}
-
-	if b.state == Closed && b.filled >= b.minReq {
-		if float64(b.fails)/float64(b.filled) > b.threshold {
-			b.state = Open
-			b.openedAt = now
-		}
+	switch {
+	case b.state == HalfOpen && ok:
+		// A probe is decisive on its own: the window from before the cooldown
+		// must not outvote it.
+		clear(b.ring)
+		b.state = Closed
+	case b.state == HalfOpen:
+		b.state = Open
+		b.openedAt = now
+	case b.state == Closed && !ok && b.failing(now):
+		b.state = Open
+		b.openedAt = now
 	}
 	return b.state
 }
 
-func (b *breaker) reset() {
-	for i := range b.ring {
-		b.ring[i] = 0
+// failing reports whether the recent error ratio is above the threshold. Old
+// samples are ignored, so a restart the backend has recovered from is not held
+// against it. Only a failure asks this question: a success never opens a circuit.
+func (b *breaker) failing(now time.Time) bool {
+	recent, fails := 0, 0
+	for _, s := range b.ring {
+		if s.at.IsZero() || now.Sub(s.at) > b.window {
+			continue
+		}
+		recent++
+		if s.failed {
+			fails++
+		}
 	}
-	b.idx, b.filled, b.fails = 0, 0, 0
+	return recent >= b.minReq && float64(fails)/float64(recent) > b.threshold
 }
 
 func (b *breaker) currentState() State {
@@ -169,8 +165,7 @@ func (g *Group) get(key string) *breaker {
 	if b = g.breakers[key]; b != nil {
 		return b
 	}
-	b = newBreaker(g.cfg.WindowSize, g.cfg.ErrorThreshold, g.cfg.MinRequests,
-		time.Duration(g.cfg.CooldownMs)*time.Millisecond)
+	b = newBreaker(g.cfg.WindowSize, ms(g.cfg.WindowMs), g.cfg.ErrorThreshold, g.cfg.MinRequests, ms(g.cfg.CooldownMs))
 	g.breakers[key] = b
 	g.m.SetBreakerState(key, b.state.String())
 	return b
@@ -239,3 +234,5 @@ func (g *Group) Retain(keys map[string]bool) {
 	}
 	g.m.RetainBreakers(keys)
 }
+
+func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }

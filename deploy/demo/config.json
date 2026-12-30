@@ -38,6 +38,7 @@
   "breaker": {
     "enabled": true,
     "windowSize": 50,
+    "windowMs": 30000,
     "errorThreshold": 0.5,
     "cooldownMs": 10000,
     "minRequests": 20

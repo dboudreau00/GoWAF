@@ -551,8 +551,7 @@ func (dp *DataPlane) maybeAutoBypass() {
 func (dp *DataPlane) SetBypass(on bool) { dp.bypass.Store(on) }
 func (dp *DataPlane) GetBypass() bool   { return dp.bypass.Load() }
 
-// breakerTransport records each upstream outcome into the circuit breaker. A
-// transport error or a 5xx counts as a failure, unless the client caused it.
+// breakerTransport records each upstream outcome into the circuit breaker.
 type breakerTransport struct {
 	base http.RoundTripper
 	br   *breaker.Group
@@ -565,8 +564,19 @@ func (t *breakerTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		t.br.Abandon(key)
 		return resp, err
 	}
-	t.br.Record(key, err == nil && resp.StatusCode < http.StatusInternalServerError)
+	t.br.Record(key, err == nil && !unavailable(resp.StatusCode))
 	return resp, err
+}
+
+// unavailable reports whether a status means the backend cannot serve anyone. A
+// plain 500 does not: it is about one request, and counting it would let anybody
+// who finds a URL that crashes take the whole site offline by repeating it.
+func unavailable(status int) bool {
+	switch status {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
 }
 
 // clientBody remembers whether reading from the client failed, which the
