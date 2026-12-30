@@ -719,16 +719,25 @@ func TestFailoverEndsWhenNothingIsLeft(t *testing.T) {
 func TestFullBodyBufferShedsInEveryMode(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{config.ModeBlock, config.ModeDetect} {
-		r := newRig(t, okBackend, func(c *config.Config) {
-			c.WAF.Mode, c.WAF.MaxBodyBytes, c.WAF.MaxBufferBytes, c.Timeouts.ReadBodyMs = mode, 4096, 4096, 3000
+		arrived, release := make(chan struct{}), make(chan struct{})
+		r := newRig(t, func(_ http.ResponseWriter, q *http.Request) {
+			if q.URL.Path == "/hold" {
+				close(arrived)
+				<-release
+			}
+		}, func(c *config.Config) {
+			c.WAF.Mode, c.WAF.MaxBodyBytes, c.WAF.MaxBufferBytes = mode, 4096, 4096
 		})
-		c := r.dial()
-		defer c.Close()
-		_, _ = io.WriteString(c, strings.ReplaceAll("POST / HTTP/1.1\n"+rawHeaders+"Content-Type: "+form+"\nContent-Length: 4000\n\na=", "\n", "\r\n")+strings.Repeat("a", 3900))
-		waitFor(t, "the first body to arrive", func() bool {
-			s, _ := r.send("POST", "/", form, "k="+strings.Repeat("v", 1000))
-			return s == http.StatusServiceUnavailable
-		})
+		// A body stays in memory until its request is over, so once this one has
+		// reached the backend the buffer is full.
+		var wg sync.WaitGroup
+		wg.Go(func() { r.wantStatus(200, "POST", "/hold", form, "k="+strings.Repeat("v", 3900)) })
+		<-arrived
+		r.wantStatus(503, "POST", "/", form, "k="+strings.Repeat("v", 1000))
 		r.wantStatus(200, "GET", "/", "", "")
+		close(release)
+		wg.Wait()
+		waitFor(t, "the buffer to be released", func() bool { return r.active.Load() == 0 })
+		r.wantStatus(200, "POST", "/", form, "k="+strings.Repeat("v", 1000))
 	}
 }
