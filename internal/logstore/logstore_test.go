@@ -187,9 +187,10 @@ func TestS3SinkRetriesAndDoesNotHoldUpTheDisk(t *testing.T) {
 	for i := range 25 {
 		l.Log(Event{Action: "allow", Status: i})
 	}
-	time.Sleep(150 * time.Millisecond)
-	if n := countLines(t, cfg.DiskPath); n != 25 {
-		t.Errorf("disk has %d events while the store is down, want 25", n)
+	for deadline := time.Now().Add(5 * time.Second); countLines(t, cfg.DiskPath) != 25; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("disk has %d events while the store is down, want 25", countLines(t, cfg.DiskPath))
+		}
 	}
 	down.Store(false)
 	if err := l.Close(); err != nil {

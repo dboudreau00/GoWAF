@@ -58,6 +58,7 @@ type rig struct {
 	breaker *breaker.Group
 	logger  *logstore.Logger
 	logPath string
+	active  atomic.Int64 // requests inside the data plane, logging included
 }
 
 // newRig starts a data plane in front of backend. edit may adjust the config.
@@ -87,13 +88,19 @@ func newRig(t testing.TB, backend http.HandlerFunc, edit func(*config.Config)) *
 	if err != nil {
 		t.Fatal(err)
 	}
-	front := httptest.NewServer(dp)
+	r := &rig{t: t, dp: dp, metrics: m, breaker: br, logger: logger, logPath: cfg.Logging.DiskPath}
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.active.Add(1)
+		defer r.active.Add(-1)
+		dp.ServeHTTP(w, req)
+	}))
+	r.url = front.URL
 	t.Cleanup(func() {
 		front.CloseClientConnections()
 		front.Close()
 		_ = logger.Close()
 	})
-	return &rig{t: t, dp: dp, url: front.URL, metrics: m, breaker: br, logger: logger, logPath: cfg.Logging.DiskPath}
+	return r
 }
 
 func okBackend(w http.ResponseWriter, r *http.Request) {
@@ -157,8 +164,7 @@ func (r *rig) dial() net.Conn {
 // events closes the log and returns what was written.
 func (r *rig) events() []logstore.Event {
 	r.t.Helper()
-	waitFor(r.t, "requests to finish", func() bool { return r.metrics.Snapshot().Inflight == 0 })
-	time.Sleep(20 * time.Millisecond)
+	waitFor(r.t, "requests to finish", func() bool { return r.active.Load() == 0 })
 	_ = r.logger.Close()
 	b, err := os.ReadFile(r.logPath)
 	if err != nil {
@@ -293,16 +299,19 @@ func TestStalledUploadReleasesItsSlot(t *testing.T) {
 
 func TestClientAbortsDoNotTripTheBreaker(t *testing.T) {
 	t.Parallel()
+	const clients = 30 // more than breaker.minRequests
+	var arrived, wg sync.WaitGroup
+	arrived.Add(clients)
 	r := newRig(t, func(w http.ResponseWriter, q *http.Request) {
 		if q.URL.Path == "/slow" {
+			arrived.Done()
 			<-q.Context().Done()
 		}
 	}, nil)
-	var wg sync.WaitGroup
-	for range 30 {
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	for range clients {
 		wg.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
 			req, _ := http.NewRequestWithContext(ctx, "GET", r.url+"/slow", nil)
 			req.Host = testHost
 			if resp, err := http.DefaultClient.Do(req); err == nil {
@@ -310,6 +319,8 @@ func TestClientAbortsDoNotTripTheBreaker(t *testing.T) {
 			}
 		})
 	}
+	arrived.Wait() // every request is at the backend before the clients give up
+	hangUp()
 	wg.Wait()
 	r.wantStatus(200, "GET", "/", "", "")
 	closed := 0
@@ -318,8 +329,8 @@ func TestClientAbortsDoNotTripTheBreaker(t *testing.T) {
 			closed++
 		}
 	}
-	if closed != 30 {
-		t.Errorf("logged %d client_closed events, want 30", closed)
+	if closed != clients {
+		t.Errorf("logged %d client_closed events, want %d", closed, clients)
 	}
 }
 
