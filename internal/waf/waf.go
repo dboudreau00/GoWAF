@@ -1,43 +1,65 @@
 // Package waf wraps the Coraza engine loaded with the OWASP Core Rule Set.
 //
-// The engine is built once at startup and reused. Each request opens a short
-// lived transaction (Tx) that spans the whole exchange, so the same transaction
-// can evaluate the request on the way in and the response on the way out --
-// Coraza's response-phase rules (outbound data leakage, error disclosure) need
-// the request-phase state to score against.
-//
-// Every evaluation is wrapped in recover() so a bug or panic inside rule
-// processing FAILS OPEN (traffic is allowed) rather than taking the proxy down,
-// which is the "bridge if malfunctioning" requirement.
-//
-// NOTE on Coraza/CRS versions: the include names below (@coraza.conf-recommended,
-// @crs-setup.conf.example, @owasp_crs/*.conf) and the paranoia-level tx variable
-// names (tx.blocking_paranoia_level / tx.detection_paranoia_level, which are CRS
-// v4 names) follow the current Coraza + coraza-coreruleset/v4 quickstart. If you
-// pin a different CRS major version, these are the two things to adjust.
+// The engine is built once and reused. Each request opens a transaction (Tx)
+// that spans the whole exchange, because response-phase rules score against
+// request-phase state.
 package waf
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/corazawaf/coraza/v3"
 	"github.com/corazawaf/coraza/v3/types"
 
 	coreruleset "github.com/corazawaf/coraza-coreruleset/v4"
 
-	"github.com/example/gowafyourself/internal/config"
+	"github.com/dboudreau00/GoWAF/internal/config"
 )
 
-// ErrPanic indicates rule evaluation panicked and the request was failed open.
-var ErrPanic = errors.New("waf: evaluation panicked (failed open)")
+var (
+	// ErrPanic indicates rule evaluation panicked.
+	ErrPanic = errors.New("waf: evaluation panicked")
+	// ErrBodyRead indicates a body could not be read in full, so it was neither
+	// inspected nor fit to forward.
+	ErrBodyRead = errors.New("waf: body could not be read")
+	// ErrBodyTooLarge indicates the body exceeds the limit. The request body is
+	// left complete, so a caller that only detects can still forward it.
+	ErrBodyTooLarge = errors.New("waf: request body exceeds waf.maxBodyBytes or waf.maxTextBytes")
+	// ErrBusy indicates too many large bodies are waiting for inspection.
+	ErrBusy = errors.New("waf: too many large request bodies at once")
+)
+
+// The rules cost several microseconds of CPU per byte of text, so a handful of
+// large bodies could occupy every core. Bodies above heavyBody share a lane that
+// is limited to half of them, which leaves the rest for ordinary requests.
+const (
+	heavyBody     = 8 << 10
+	heavyLaneWait = 2 * time.Second
+)
 
 type Engine struct {
-	waf coraza.WAF
+	waf             coraza.WAF
+	inspectReqBody  bool
+	maxReqBody      int64
+	maxReqText      int64
+	rejectOversized bool
+	inspectRespBody bool
+	maxRespBody     int64
+	heavyLane       chan struct{}
+}
+
+// Match is one rule that fired.
+type Match struct {
+	ID  int    `json:"id"`
+	Msg string `json:"msg"`
 }
 
 // Result summarizes a WAF decision.
@@ -46,8 +68,8 @@ type Result struct {
 	Phase       string // "request" or "response"
 	RuleID      int
 	Status      int // status suggested by the interruption (typically 403)
-	Action      string
 	Msg         string
+	Location    string // target of a redirect action
 }
 
 // New builds the WAF engine from configuration.
@@ -64,101 +86,107 @@ func New(cfg config.WAFConfig) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("waf: build engine: %w", err)
 	}
-	return &Engine{waf: w}, nil
+	return &Engine{
+		waf:             w,
+		inspectReqBody:  cfg.InspectBody,
+		maxReqBody:      cfg.MaxBodyBytes,
+		maxReqText:      min(cfg.MaxTextBytes, cfg.MaxBodyBytes),
+		rejectOversized: cfg.BodyLimitAction != config.BodyLimitPartial,
+		inspectRespBody: cfg.InspectResponseBody,
+		maxRespBody:     cfg.MaxResponseBodyBytes,
+		heavyLane:       make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2)),
+	}, nil
 }
 
-// buildDirectives assembles the full SecLang program: base config, CRS setup,
-// tuning, the rule set itself, and finally any site-specific custom rules.
+// buildDirectives assembles the full SecLang program. The order matters: CRS
+// settings and exclusions have to load before the rules they affect.
 func buildDirectives(cfg config.WAFConfig) (string, error) {
 	var b strings.Builder
 	b.WriteString("Include @coraza.conf-recommended\n")
 	b.WriteString("Include @crs-setup.conf.example\n")
-	// Always enforcing at the engine level; the app layer decides block vs
-	// detect per request based on the effective mode.
+	// Always enforcing here; the data plane decides block or detect per request.
 	b.WriteString("SecRuleEngine On\n")
+	// Coraza's audit log would copy cookies and credentials to disk. The decision
+	// log replaces it.
+	b.WriteString("SecAuditEngine Off\n")
 
 	if cfg.InspectBody {
+		// One above our own limit, so the data plane is what decides on oversize.
+		// The in-memory limit matches, which keeps bodies off the disk.
 		b.WriteString("SecRequestBodyAccess On\n")
-		fmt.Fprintf(&b, "SecRequestBodyLimit %d\n", cfg.MaxBodyBytes)
-		b.WriteString("SecRequestBodyLimitAction ProcessPartial\n")
+		fmt.Fprintf(&b, "SecRequestBodyLimit %d\n", cfg.MaxBodyBytes+1)
+		fmt.Fprintf(&b, "SecRequestBodyInMemoryLimit %d\n", cfg.MaxBodyBytes+1)
+		// Covers text fields next to the files in a multipart body. Coraza parses
+		// SecRequestBodyNoFilesLimit but does not act on it.
+		fmt.Fprintf(&b, "SecRule ARGS_COMBINED_SIZE \"@gt %d\" \"id:99001,phase:2,t:none,deny,status:413,log,"+
+			"msg:'Request text exceeds waf.maxTextBytes'\"\n", cfg.MaxTextBytes)
 	} else {
 		b.WriteString("SecRequestBodyAccess Off\n")
 	}
 
 	if cfg.InspectResponseBody {
 		b.WriteString("SecResponseBodyAccess On\n")
-		fmt.Fprintf(&b, "SecResponseBodyLimit %d\n", cfg.MaxResponseBodyBytes)
+		fmt.Fprintf(&b, "SecResponseBodyLimit %d\n", cfg.MaxResponseBodyBytes+1)
 		b.WriteString("SecResponseBodyLimitAction ProcessPartial\n")
 		b.WriteString("SecResponseBodyMimeType text/plain text/html text/xml application/json\n")
 	} else {
 		b.WriteString("SecResponseBodyAccess Off\n")
 	}
 
-	// Paranoia level + anomaly threshold (CRS v4 variable names).
-	fmt.Fprintf(&b, "SecAction \"id:900000,phase:1,nolog,pass,t:none,setvar:tx.blocking_paranoia_level=%d\"\n", cfg.ParanoiaLevel)
-	fmt.Fprintf(&b, "SecAction \"id:900001,phase:1,nolog,pass,t:none,setvar:tx.detection_paranoia_level=%d\"\n", cfg.ParanoiaLevel)
-	fmt.Fprintf(&b, "SecAction \"id:900110,phase:1,nolog,pass,t:none,setvar:tx.inbound_anomaly_score_threshold=%d\"\n", cfg.AnomalyThreshold)
+	setvar := func(id int, format string, args ...any) {
+		fmt.Fprintf(&b, "SecAction \"id:%d,phase:1,nolog,pass,t:none,setvar:'tx.%s'\"\n", id, fmt.Sprintf(format, args...))
+	}
+	setvar(900000, "blocking_paranoia_level=%d", cfg.ParanoiaLevel)
+	setvar(900001, "detection_paranoia_level=%d", cfg.ParanoiaLevel)
+	// Parse bodies that arrive without a Content-Type instead of skipping them.
+	setvar(900010, "enforce_bodyproc_urlencoded=1")
+	setvar(900110, "inbound_anomaly_score_threshold=%d", cfg.AnomalyThreshold)
 	if cfg.OutboundAnomalyThreshold > 0 {
-		fmt.Fprintf(&b, "SecAction \"id:900111,phase:1,nolog,pass,t:none,setvar:tx.outbound_anomaly_score_threshold=%d\"\n", cfg.OutboundAnomalyThreshold)
+		setvar(900111, "outbound_anomaly_score_threshold=%d", cfg.OutboundAnomalyThreshold)
+	}
+	if len(cfg.AllowedMethods) > 0 {
+		setvar(900200, "allowed_methods=%s", strings.Join(cfg.AllowedMethods, " "))
 	}
 
+	// Host files are inlined: an Include would resolve inside the embedded CRS.
+	if err := inline(&b, "exclusions", cfg.ExclusionsPath); err != nil {
+		return "", err
+	}
 	b.WriteString("Include @owasp_crs/*.conf\n")
-
-	// Custom rules are appended as literal directive text. A plain `Include
-	// <path>` would resolve against the embedded CRS filesystem, not the host
-	// disk, so the file is read and inlined instead.
-	if cfg.CustomRulesPath != "" {
-		extra, err := readFile(cfg.CustomRulesPath)
-		if err != nil {
-			return "", fmt.Errorf("waf: read custom rules %q: %w", cfg.CustomRulesPath, err)
-		}
-		b.WriteString("\n# ---- site-specific rules ----\n")
-		b.WriteString(extra)
-		b.WriteString("\n")
+	if err := inline(&b, "custom rules", cfg.CustomRulesPath); err != nil {
+		return "", err
 	}
 	return b.String(), nil
 }
 
 // Tx is a single request/response transaction. Create one per exchange with
-// NewTx and always Close it (defer) to release engine resources.
+// NewTx and always Close it.
 type Tx struct {
-	tx types.Transaction
+	tx  types.Transaction // nil until EvaluateRequest
+	eng *Engine
 }
 
-// NewTx opens a transaction for one HTTP exchange.
-func (e *Engine) NewTx() *Tx { return &Tx{tx: e.waf.NewTransaction()} }
+func (e *Engine) NewTx() *Tx { return &Tx{eng: e} }
 
-// Close finalizes logging and releases the transaction.
+// Close releases the transaction.
 func (t *Tx) Close() {
 	if t == nil || t.tx == nil {
 		return
 	}
-	defer func() { _ = recover() }() // never let teardown take down a request
+	defer func() { _ = recover() }() // teardown must never take down a request
 	t.tx.ProcessLogging()
 	_ = t.tx.Close()
 	t.tx = nil
 }
 
-// matchedRulesProvider is satisfied by Coraza transactions; used to enrich the
-// log message with human-readable rule text when available.
-type matchedRulesProvider interface {
-	MatchedRules() []types.MatchedRule
-}
+// EvaluateRequest runs request-phase inspection. It leaves r.Body holding the
+// complete original body, except after ErrBodyRead.
+func (t *Tx) EvaluateRequest(r *http.Request, clientIP string) (res Result, err error) {
+	defer recoverTo(&res, &err)
+	tx := t.eng.waf.NewTransaction()
+	t.tx = tx
 
-// EvaluateRequest runs request-phase inspection. When inspectBody is set it
-// buffers the body (bounded by maxBody) for the rule engine, and always restores
-// r.Body intact so the reverse proxy forwards the request unchanged.
-func (t *Tx) EvaluateRequest(r *http.Request, maxBody int64, inspectBody bool) (res Result, err error) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			res = Result{}
-			err = fmt.Errorf("%w: %v", ErrPanic, rec)
-		}
-	}()
-	tx := t.tx
-
-	client, cport := splitHostPort(r.RemoteAddr)
-	tx.ProcessConnection(client, cport, "", 0)
+	tx.ProcessConnection(clientIP, 0, "", 0)
 	tx.ProcessURI(r.URL.String(), r.Method, r.Proto)
 
 	for k, vals := range r.Header {
@@ -166,51 +194,88 @@ func (t *Tx) EvaluateRequest(r *http.Request, maxBody int64, inspectBody bool) (
 			tx.AddRequestHeader(k, v)
 		}
 	}
+	// net/http moves these two out of the header map.
 	if r.Host != "" {
 		tx.AddRequestHeader("Host", r.Host)
 		tx.SetServerName(r.Host)
 	}
+	for _, te := range r.TransferEncoding {
+		tx.AddRequestHeader("Transfer-Encoding", te)
+	}
 	if it := tx.ProcessRequestHeaders(); it != nil {
-		return interruption(tx, it, "request"), nil
+		return t.interruption(it, "request"), nil
 	}
 
-	if inspectBody && r.Body != nil && tx.IsRequestBodyAccessible() {
-		inspect, restore, rerr := boundedRead(r.Body, maxBody)
-		r.Body = restore
-		if rerr != nil {
-			return Result{}, rerr
+	if t.eng.inspectReqBody && r.Body != nil && r.Body != http.NoBody {
+		body, oversized, err := t.readBody(r)
+		if err != nil {
+			return Result{}, err
 		}
-		if len(inspect) > 0 {
-			// A fully buffered body has a known length; an oversized one is
-			// streamed, so leave ContentLength alone in that case.
-			if int64(len(inspect)) < maxBody {
-				r.ContentLength = int64(len(inspect))
+		if oversized && t.eng.rejectOversized {
+			return Result{}, ErrBodyTooLarge
+		}
+		if len(body) > heavyBody {
+			leave, err := t.eng.enterHeavyLane(r.Context())
+			if err != nil {
+				return Result{}, err
 			}
-			if it, _, werr := tx.WriteRequestBody(inspect); werr != nil {
-				return Result{}, werr
+			defer leave()
+		}
+		if len(body) > 0 {
+			if it, _, err := tx.WriteRequestBody(body); err != nil {
+				return Result{}, err
 			} else if it != nil {
-				return interruption(tx, it, "request"), nil
+				return t.interruption(it, "request"), nil
 			}
 		}
-		if it, perr := tx.ProcessRequestBody(); perr != nil {
-			return Result{}, perr
-		} else if it != nil {
-			return interruption(tx, it, "request"), nil
-		}
+	}
+
+	// Runs even without a body: phase 2 holds the CRS attack rules for the URL,
+	// headers and cookies, and the anomaly-score decision itself.
+	it, err := tx.ProcessRequestBody()
+	if err != nil {
+		return Result{}, err
+	}
+	if it != nil {
+		return t.interruption(it, "request"), nil
 	}
 	return Result{}, nil
 }
 
-// EvaluateResponse runs response-phase inspection on the upstream reply. Like
-// the request path it restores resp.Body so the response can still be streamed
-// to the client when it is allowed through.
-func (t *Tx) EvaluateResponse(resp *http.Response, maxBody int64, inspectBody bool) (res Result, err error) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			res = Result{}
-			err = fmt.Errorf("%w: %v", ErrPanic, rec)
-		}
-	}()
+func (e *Engine) enterHeavyLane(ctx context.Context) (leave func(), err error) {
+	timer := time.NewTimer(heavyLaneWait)
+	defer timer.Stop()
+	select {
+	case e.heavyLane <- struct{}{}:
+		return func() { <-e.heavyLane }, nil
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	return nil, ErrBusy
+}
+
+func (t *Tx) readBody(r *http.Request) (body []byte, oversized bool, err error) {
+	limit := t.eng.maxReqText
+	if ct := r.Header.Values("Content-Type"); len(ct) == 1 && strings.HasPrefix(strings.ToLower(ct[0]), "multipart/form-data") {
+		limit = t.eng.maxReqBody // files are not run through the rules
+	}
+	body, restore, oversized, err := boundedRead(r.Body, r.ContentLength, limit)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %w", ErrBodyRead, err)
+	}
+	r.Body = restore
+	if !oversized {
+		r.ContentLength = int64(len(body))
+		// Trailers arrive after the body and no rule has seen them.
+		r.Trailer = nil
+	}
+	return body, oversized, nil
+}
+
+// EvaluateResponse runs response-phase inspection on the upstream reply and
+// leaves resp.Body holding the complete original body.
+func (t *Tx) EvaluateResponse(resp *http.Response) (res Result, err error) {
+	defer recoverTo(&res, &err)
 	tx := t.tx
 
 	for k, vals := range resp.Header {
@@ -218,83 +283,124 @@ func (t *Tx) EvaluateResponse(resp *http.Response, maxBody int64, inspectBody bo
 			tx.AddResponseHeader(k, v)
 		}
 	}
-	proto := resp.Proto
-	if proto == "" {
-		proto = "HTTP/1.1"
+	if it := tx.ProcessResponseHeaders(resp.StatusCode, resp.Proto); it != nil {
+		return t.interruption(it, "response"), nil
 	}
-	if it := tx.ProcessResponseHeaders(resp.StatusCode, proto); it != nil {
-		return interruption(tx, it, "response"), nil
+	// After a 101 the body is the raw two-way connection, not a payload.
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		return Result{}, nil
 	}
 
-	if inspectBody && resp.Body != nil && tx.IsResponseBodyAccessible() {
-		inspect, restore, rerr := boundedRead(resp.Body, maxBody)
-		resp.Body = restore
-		if rerr != nil {
-			return Result{}, rerr
+	// The media type check keeps event streams and downloads from being held back.
+	if t.eng.inspectRespBody && resp.Body != nil && tx.IsResponseBodyProcessable() {
+		body, restore, _, err := boundedRead(resp.Body, resp.ContentLength, t.eng.maxRespBody)
+		if err != nil {
+			return Result{}, fmt.Errorf("%w: %w", ErrBodyRead, err)
 		}
-		if len(inspect) > 0 {
-			if it, _, werr := tx.WriteResponseBody(inspect); werr != nil {
-				return Result{}, werr
+		resp.Body = restore
+		if len(body) > 0 {
+			if it, _, err := tx.WriteResponseBody(body); err != nil {
+				return Result{}, err
 			} else if it != nil {
-				return interruption(tx, it, "response"), nil
+				return t.interruption(it, "response"), nil
 			}
 		}
-		if it, perr := tx.ProcessResponseBody(); perr != nil {
-			return Result{}, perr
-		} else if it != nil {
-			return interruption(tx, it, "response"), nil
-		}
+	}
+
+	it, err := tx.ProcessResponseBody()
+	if err != nil {
+		return Result{}, err
+	}
+	if it != nil {
+		return t.interruption(it, "response"), nil
 	}
 	return Result{}, nil
 }
 
-// boundedRead reads up to maxBody bytes for inspection while guaranteeing the
-// caller can still forward the *entire* stream. It returns the bytes to inspect
-// and a replacement ReadCloser carrying the full original content.
-//
-// Reading maxBody+1 is what distinguishes "the whole body fit" from "there is
-// more to come": in the oversized case the buffered prefix is chained back in
-// front of the unread remainder so nothing is ever truncated in transit.
-func boundedRead(rc io.ReadCloser, maxBody int64) ([]byte, io.ReadCloser, error) {
-	if maxBody < 0 {
-		maxBody = 0
+// Matches lists the rules that fired so far, without the CRS bookkeeping rules
+// that say nothing about the request.
+func (t *Tx) Matches() []Match {
+	if t == nil || t.tx == nil {
+		return nil
 	}
-	buf := make([]byte, maxBody+1)
-	n, err := io.ReadFull(rc, buf)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return nil, io.NopCloser(bytes.NewReader(buf[:n])), err
+	var out []Match
+	seen := map[int]bool{}
+	for _, mr := range t.tx.MatchedRules() {
+		id := mr.Rule().ID()
+		if mr.Message() == "" || seen[id] || isBookkeeping(id) {
+			continue
+		}
+		seen[id] = true
+		out = append(out, Match{ID: id, Msg: mr.Message()})
 	}
-	consumed := buf[:n]
-
-	if int64(n) > maxBody {
-		// Oversized: inspect the bounded prefix, forward prefix + remainder.
-		return consumed[:maxBody], io.NopCloser(io.MultiReader(bytes.NewReader(consumed), rc)), nil
-	}
-	// Whole body fit within the limit.
-	_ = rc.Close()
-	return consumed, io.NopCloser(bytes.NewReader(consumed)), nil
+	return out
 }
 
-func interruption(tx types.Transaction, it *types.Interruption, phase string) Result {
-	msg := it.Data
-	if mp, ok := tx.(matchedRulesProvider); ok {
-		for _, mr := range mp.MatchedRules() {
-			if mr.Rule().ID() == it.RuleID && mr.Message() != "" {
-				msg = mr.Message()
-				break
-			}
+// isBookkeeping reports whether a rule belongs to the CRS initialization (901),
+// blocking-evaluation (949, 959) or correlation (980) files.
+func isBookkeeping(id int) bool {
+	switch id / 1000 {
+	case 901, 949, 959, 980:
+		return true
+	}
+	return false
+}
+
+func (t *Tx) interruption(it *types.Interruption, phase string) Result {
+	res := Result{Interrupted: true, Phase: phase, RuleID: it.RuleID, Status: it.Status, Msg: it.Data}
+	for _, mr := range t.tx.MatchedRules() {
+		if mr.Rule().ID() == it.RuleID && mr.Message() != "" {
+			res.Msg = mr.Message()
+			break
 		}
 	}
-	status := it.Status
-	if status == 0 {
-		status = http.StatusForbidden
+	if it.Action == "redirect" {
+		res.Location = it.Data
+		if res.Status == 0 {
+			res.Status = http.StatusFound
+		}
 	}
-	return Result{
-		Interrupted: true,
-		Phase:       phase,
-		RuleID:      it.RuleID,
-		Status:      status,
-		Action:      it.Action,
-		Msg:         msg,
+	if res.Status == 0 {
+		res.Status = http.StatusForbidden
 	}
+	return res
+}
+
+func recoverTo(res *Result, err *error) {
+	if rec := recover(); rec != nil {
+		*res = Result{}
+		*err = fmt.Errorf("%w: %v", ErrPanic, rec)
+	}
+}
+
+// boundedRead reads up to limit bytes for inspection and returns a replacement
+// body that still yields the entire stream. sizeHint is the declared length, or
+// negative when unknown.
+//
+// A read error is returned as is, and not treated as the end of the body: a
+// client that sends a malformed chunk must not get its request forwarded.
+func boundedRead(rc io.ReadCloser, sizeHint, limit int64) (inspect []byte, restore io.ReadCloser, oversized bool, err error) {
+	limit = max(limit, 0)
+	var buf bytes.Buffer
+	// Sized from the declared length, capped so that a header alone cannot make
+	// the proxy reserve the full limit.
+	const maxPrealloc = 64 << 10
+	buf.Grow(int(min(max(sizeHint, 0), limit, maxPrealloc)) + bytes.MinRead)
+
+	n, err := buf.ReadFrom(io.LimitReader(rc, limit+1))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	data := buf.Bytes()
+	if n > limit {
+		return data[:limit], &joinedBody{io.MultiReader(bytes.NewReader(data), rc), rc}, true, nil
+	}
+	_ = rc.Close()
+	return data, io.NopCloser(bytes.NewReader(data)), false, nil
+}
+
+// joinedBody replays a buffered prefix and closes the stream behind it.
+type joinedBody struct {
+	io.Reader
+	io.Closer
 }

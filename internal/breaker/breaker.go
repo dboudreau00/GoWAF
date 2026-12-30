@@ -1,18 +1,15 @@
 // Package breaker implements a per-backend circuit breaker over a rolling
-// window of request outcomes. It trips OPEN when the recent error ratio exceeds
-// a threshold, fast-fails while OPEN, then permits a single HALF-OPEN probe
-// after a cooldown; a healthy probe re-closes it.
-//
-// The state machine (including the half-open reset that validate_concurrency.py
-// caught as a bug) is mirrored from that validated model.
+// window of request outcomes. It opens when the recent error ratio exceeds a
+// threshold, fast-fails while open, then lets a single probe through after a
+// cooldown. A healthy probe closes it again.
 package breaker
 
 import (
 	"sync"
 	"time"
 
-	"github.com/example/gowafyourself/internal/config"
-	"github.com/example/gowafyourself/internal/metrics"
+	"github.com/dboudreau00/GoWAF/internal/config"
+	"github.com/dboudreau00/GoWAF/internal/metrics"
 )
 
 type State int
@@ -42,6 +39,7 @@ type breaker struct {
 	fails     int
 	state     State
 	openedAt  time.Time
+	probedAt  time.Time
 	size      int
 	threshold float64
 	minReq    int
@@ -65,14 +63,36 @@ func newBreaker(size int, threshold float64, minReq int, cooldown time.Duration)
 func (b *breaker) allow(now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.state == Open {
-		if now.Sub(b.openedAt) >= b.cooldown {
-			b.state = HalfOpen // permit exactly one probe
-			return true
+	switch b.state {
+	case Open:
+		if now.Sub(b.openedAt) < b.cooldown {
+			return false
 		}
-		return false
+		b.state = HalfOpen
+		b.probedAt = now
+		return true
+	case HalfOpen:
+		// One probe at a time. A probe that never reports back is given up on
+		// after another cooldown, so it cannot wedge the circuit.
+		if now.Sub(b.probedAt) < b.cooldown {
+			return false
+		}
+		b.probedAt = now
+		return true
+	default:
+		return true
 	}
-	return true
+}
+
+// abandon releases a probe that ended without saying anything about the
+// backend, such as a client disconnect. The next request probes again.
+func (b *breaker) abandon() State {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == HalfOpen {
+		b.state = Open
+	}
+	return b.state
 }
 
 func (b *breaker) record(ok bool, now time.Time) State {
@@ -90,9 +110,8 @@ func (b *breaker) record(ok bool, now time.Time) State {
 		b.filled++
 	}
 
-	// A half-open probe is decisive on its own outcome: success closes and
-	// resets the window; failure re-opens. The stale pre-cooldown window must
-	// not influence this decision.
+	// A probe is decisive on its own: the window from before the cooldown must
+	// not outvote it.
 	if b.state == HalfOpen {
 		if ok {
 			b.reset()
@@ -141,7 +160,6 @@ func NewGroup(cfg config.BreakerConfig, m *metrics.Metrics) *Group {
 func (g *Group) get(key string) *breaker {
 	g.mu.RLock()
 	b := g.breakers[key]
-	cfg := g.cfg
 	g.mu.RUnlock()
 	if b != nil {
 		return b
@@ -151,17 +169,24 @@ func (g *Group) get(key string) *breaker {
 	if b = g.breakers[key]; b != nil {
 		return b
 	}
-	b = newBreaker(cfg.WindowSize, cfg.ErrorThreshold, cfg.MinRequests,
-		time.Duration(cfg.CooldownMs)*time.Millisecond)
+	b = newBreaker(g.cfg.WindowSize, g.cfg.ErrorThreshold, g.cfg.MinRequests,
+		time.Duration(g.cfg.CooldownMs)*time.Millisecond)
 	g.breakers[key] = b
 	g.m.SetBreakerState(key, b.state.String())
 	return b
 }
 
+func (g *Group) enabled() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.cfg.Enabled
+}
+
 // Allow reports whether a request to the backend should proceed. When the
-// breaker is disabled it always allows.
+// breaker is disabled it always allows. A true result must be followed by
+// Record or Abandon.
 func (g *Group) Allow(key string) bool {
-	if !g.cfg.Enabled {
+	if !g.enabled() {
 		return true
 	}
 	return g.get(key).allow(time.Now())
@@ -169,26 +194,48 @@ func (g *Group) Allow(key string) bool {
 
 // Record feeds an outcome for the backend and publishes any state change.
 func (g *Group) Record(key string, ok bool) {
-	if !g.cfg.Enabled {
+	if !g.enabled() {
 		return
 	}
-	st := g.get(key).record(ok, time.Now())
-	g.m.SetBreakerState(key, st.String())
+	g.m.SetBreakerState(key, g.get(key).record(ok, time.Now()).String())
+}
+
+// Abandon reports that a request ended without revealing backend health.
+func (g *Group) Abandon(key string) {
+	if !g.enabled() {
+		return
+	}
+	g.m.SetBreakerState(key, g.get(key).abandon().String())
 }
 
 // State returns the current breaker state string for a backend.
 func (g *Group) State(key string) string {
-	if !g.cfg.Enabled {
+	if !g.enabled() {
 		return "disabled"
 	}
 	return g.get(key).currentState().String()
 }
 
-// UpdateConfig swaps in new breaker settings (used on hot-reload). Existing
-// per-backend state is cleared so new thresholds take effect cleanly.
+// UpdateConfig swaps in new breaker settings. State is kept when nothing
+// changed, so an unrelated edit does not reset circuits that are open.
 func (g *Group) UpdateConfig(cfg config.BreakerConfig) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	if cfg == g.cfg {
+		return
+	}
 	g.cfg = cfg
 	g.breakers = map[string]*breaker{}
-	g.mu.Unlock()
+}
+
+// Retain forgets every backend that is not in keys.
+func (g *Group) Retain(keys map[string]bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for k := range g.breakers {
+		if !keys[k] {
+			delete(g.breakers, k)
+		}
+	}
+	g.m.RetainBreakers(keys)
 }

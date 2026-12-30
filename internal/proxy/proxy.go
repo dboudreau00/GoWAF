@@ -1,102 +1,55 @@
-// Package proxy is the GoWAFyourself data plane. For every request it resolves
-// the upstream by Host, applies admission control, runs request-phase WAF rules,
-// load balances across healthy backends, proxies the request, runs response-phase
-// rules on the way back, feeds the circuit breaker, and logs the outcome.
-//
-// "Bridge if malfunctioning" is realized three ways: a global bypass switch (with
-// an optional auto-trip after N WAF panics) skips the WAF entirely, WAF evaluation
-// fails open on any internal error or panic, and the per-backend circuit breaker
-// fast-fails a sick upstream instead of hammering it.
+// Package proxy is the data plane. For every request it resolves the upstream by
+// Host, applies admission control, runs request-phase WAF rules, picks a healthy
+// backend, proxies, runs response-phase rules on the way back, feeds the circuit
+// breaker, and logs one decision.
 package proxy
 
 import (
-	"bufio"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/example/gowafyourself/internal/admission"
-	"github.com/example/gowafyourself/internal/breaker"
-	"github.com/example/gowafyourself/internal/config"
-	"github.com/example/gowafyourself/internal/logstore"
-	"github.com/example/gowafyourself/internal/metrics"
-	"github.com/example/gowafyourself/internal/waf"
+	"github.com/dboudreau00/GoWAF/internal/admission"
+	"github.com/dboudreau00/GoWAF/internal/breaker"
+	"github.com/dboudreau00/GoWAF/internal/config"
+	"github.com/dboudreau00/GoWAF/internal/logstore"
+	"github.com/dboudreau00/GoWAF/internal/metrics"
+	"github.com/dboudreau00/GoWAF/internal/waf"
 )
 
-type ctxKey int
+// Decision actions, as they appear in the log.
+const (
+	actionAllow         = "allow"
+	actionBlock         = "block"
+	actionDetect        = "detect"
+	actionQueueRejected = "queue_rejected"
+	actionNoRoute       = "no_route"
+	actionUpstreamError = "upstream_error"
+	actionWAFError      = "waf_error"
+	actionClientClosed  = "client_closed"
+)
 
-const stateCtxKey ctxKey = 0
+// statusClientClosed is the conventional log status for a client that hung up
+// before it was answered. It is never sent.
+const statusClientClosed = 499
 
-// errResponseBlocked signals from ModifyResponse to ErrorHandler that the WAF
-// rejected the upstream response (as opposed to a transport failure).
-var errResponseBlocked = errors.New("response blocked by WAF")
-
-// backendTarget is one resolved upstream backend.
-type backendTarget struct {
-	raw string
-	url *url.URL
-}
-
-func backendKey(u *url.URL) string { return u.Scheme + "://" + u.Host }
-
-// reqState is the per-request state shared between ServeHTTP and the
-// ReverseProxy callbacks (Rewrite, ModifyResponse, ErrorHandler).
-type reqState struct {
-	target   *backendTarget
-	tx       *waf.Tx
-	mode     string
-	result   *waf.Result // set when the response phase interrupts
-	terminal string      // terminal action decided inside a callback
-}
-
-func stateFrom(ctx context.Context) *reqState {
-	st, _ := ctx.Value(stateCtxKey).(*reqState)
-	return st
-}
-
-// upstream holds the compiled routing state for one Host.
-type upstream struct {
-	host    string
-	mode    string // effective WAF mode (block|detect|off)
-	bypass  bool   // per-upstream bridge
-	targets []*backendTarget
-	rr      atomic.Uint32
-	proxy   *httputil.ReverseProxy
-
-	// WAF settings captured at build time; Rebuild() runs on every config
-	// change, so these stay in step with the live config.
-	inspectReqBody  bool
-	maxReqBody      int64
-	inspectResp     bool
-	inspectRespBody bool
-	maxRespBody     int64
-}
-
-// pick selects the next healthy backend (round-robin), consulting the breaker.
-// Returns (nil,false) when every backend is open and none is ready to probe.
-func (up *upstream) pick(g *breaker.Group) (*backendTarget, bool) {
-	n := len(up.targets)
-	start := int(up.rr.Add(1))
-	for i := 0; i < n; i++ {
-		t := up.targets[(start+i)%n]
-		if g.Allow(backendKey(t.url)) {
-			return t, true
-		}
-	}
-	return nil, false
-}
-
-type runtimeState struct {
-	hosts map[string]*upstream
-}
+var (
+	errResponseBlocked = errors.New("response blocked by WAF")
+	errNotInspected    = errors.New("response could not be inspected")
+)
 
 // DataPlane is the top-level http.Handler for proxied traffic.
 type DataPlane struct {
@@ -105,270 +58,492 @@ type DataPlane struct {
 	admit   *admission.Controller
 	breaker *breaker.Group
 	logger  *logstore.Logger
-	bt      *breakerTransport
+	proxy   *httputil.ReverseProxy
 
 	engine atomic.Pointer[waf.Engine] // swapped when rule-affecting config changes
 	bypass atomic.Bool                // global bridge switch (operational, not persisted)
 	rt     atomic.Pointer[runtimeState]
 }
 
-// SetEngine swaps in a newly built rule engine. In-flight requests keep using
-// the engine they started with, since each holds its own transaction.
-func (dp *DataPlane) SetEngine(e *waf.Engine) { dp.engine.Store(e) }
+// runtimeState is everything compiled from the config. A request loads it once
+// and keeps it, so a reload never changes the rules under a request in flight.
+type runtimeState struct {
+	hosts           map[string]*upstream
+	trusted         []netip.Prefix
+	inspectResp     bool
+	inspectRespBody bool
+	failOpen        bool
+	readBodyTimeout time.Duration
+	redact          []string
+}
+
+type upstream struct {
+	mode    string // effective WAF mode (block|detect|off)
+	bypass  bool   // per-upstream bridge
+	targets []*backendTarget
+	rr      atomic.Uint32
+}
+
+type backendTarget struct {
+	raw string
+	url *url.URL
+}
+
+func backendKey(u *url.URL) string { return u.Scheme + "://" + u.Host }
+
+// pick selects the next healthy backend (round-robin), consulting the breaker.
+// It returns false when every circuit is open and none is ready to probe.
+func (up *upstream) pick(g *breaker.Group) (*backendTarget, bool) {
+	n := uint32(len(up.targets))
+	start := up.rr.Add(1) % n
+	for i := range n {
+		t := up.targets[(start+i)%n]
+		if g.Allow(backendKey(t.url)) {
+			return t, true
+		}
+	}
+	return nil, false
+}
 
 func NewDataPlane(mgr *config.Manager, m *metrics.Metrics, admit *admission.Controller,
 	br *breaker.Group, engine *waf.Engine, logger *logstore.Logger) (*DataPlane, error) {
+	const maxIdlePerBackend = 256 // the default of 2 would redial constantly under load
 	base := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		// No Proxy: backend traffic must not follow HTTP_PROXY from the environment.
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   32,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          4 * maxIdlePerBackend,
+		MaxIdleConnsPerHost:   maxIdlePerBackend,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: ms(mgr.Get().Timeouts.UpstreamHeaderMs),
+		ExpectContinueTimeout: time.Second,
 	}
 	dp := &DataPlane{cfg: mgr, metrics: m, admit: admit, breaker: br, logger: logger}
+	dp.proxy = &httputil.ReverseProxy{
+		Rewrite:        rewrite,
+		ModifyResponse: dp.inspectResponse,
+		ErrorHandler:   dp.handleProxyError,
+		Transport:      &breakerTransport{base: base, br: br},
+		BufferPool:     &bufferPool{},
+	}
 	dp.engine.Store(engine)
-	dp.bt = &breakerTransport{base: base, br: br}
 	if err := dp.Rebuild(); err != nil {
 		return nil, err
 	}
 	return dp, nil
 }
 
-// Rebuild recompiles routing and proxy state from the current config. Called at
-// startup and after every config change (SIGHUP reload or panel edit).
+// SetEngine swaps in a newly built rule engine. Requests in flight keep the
+// engine they started with.
+func (dp *DataPlane) SetEngine(e *waf.Engine) { dp.engine.Store(e) }
+
+// Rebuild recompiles routing from the current config.
 func (dp *DataPlane) Rebuild() error {
 	cfg := dp.cfg.Get()
-	hosts := make(map[string]*upstream, len(cfg.Upstreams))
-	for _, uc := range cfg.Upstreams {
-		up, err := dp.buildUpstream(uc, cfg)
-		if err != nil {
-			return err
-		}
-		hosts[strings.ToLower(uc.Host)] = up
+	trusted, err := cfg.Listen.TrustedPrefixes()
+	if err != nil {
+		return err
 	}
-	dp.rt.Store(&runtimeState{hosts: hosts})
+	rt := &runtimeState{
+		hosts:           make(map[string]*upstream, len(cfg.Upstreams)),
+		trusted:         trusted,
+		inspectResp:     cfg.WAF.InspectResponse,
+		inspectRespBody: cfg.WAF.InspectResponseBody,
+		failOpen:        cfg.WAF.FailOpen,
+		readBodyTimeout: ms(cfg.Timeouts.ReadBodyMs),
+		redact:          cfg.Logging.RedactParams,
+	}
+	keys := map[string]bool{}
+	for _, uc := range cfg.Upstreams {
+		up := &upstream{mode: cfg.EffectiveMode(uc), bypass: uc.Bypass}
+		for _, raw := range uc.Backends() {
+			u, err := url.Parse(raw)
+			if err != nil {
+				return fmt.Errorf("proxy: upstream %q target %q: %w", uc.Host, raw, err)
+			}
+			up.targets = append(up.targets, &backendTarget{raw: raw, url: u})
+			keys[backendKey(u)] = true
+		}
+		rt.hosts[normalizeHost(uc.Host)] = up
+	}
+	dp.rt.Store(rt)
+	dp.breaker.Retain(keys)
 	return nil
 }
 
-func (dp *DataPlane) buildUpstream(uc config.UpstreamConfig, cfg *config.Config) (*upstream, error) {
-	var targets []*backendTarget
-	for _, raw := range uc.Backends() {
-		u, err := url.Parse(raw)
-		if err != nil {
-			return nil, fmt.Errorf("proxy: upstream %q target %q: %w", uc.Host, raw, err)
-		}
-		targets = append(targets, &backendTarget{raw: raw, url: u})
-	}
-	up := &upstream{
-		host:            uc.Host,
-		mode:            cfg.EffectiveMode(uc),
-		bypass:          uc.Bypass,
-		targets:         targets,
-		inspectReqBody:  cfg.WAF.InspectBody,
-		maxReqBody:      cfg.WAF.MaxBodyBytes,
-		inspectResp:     cfg.WAF.InspectResponse,
-		inspectRespBody: cfg.WAF.InspectResponseBody,
-		maxRespBody:     cfg.WAF.MaxResponseBodyBytes,
-	}
+// exchange is the state of one request, shared with the ReverseProxy callbacks.
+type exchange struct {
+	id       string
+	start    time.Time
+	clientIP string
+	trusted  bool // the direct peer is a trusted proxy
+	rt       *runtimeState
+	mode     string
+	tx       *waf.Tx
+	target   *backendTarget
+	body     *clientBody
+	rec      *statusRecorder
 
-	up.proxy = &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			t := up.targets[0]
-			if st := stateFrom(pr.In.Context()); st != nil && st.target != nil {
-				t = st.target
-			}
-			pr.SetURL(t.url)
-			pr.SetXForwarded()
-			// Preserve the client's Host header for vhosted backends.
-			pr.Out.Host = pr.In.Host
-		},
+	action string
+	status int // answered by the proxy itself; 0 means use rec
+	result *waf.Result
+	err    error
+}
 
-		// Response-phase inspection happens here, on the same transaction that
-		// evaluated the request, so CRS outbound rules score against inbound state.
-		ModifyResponse: func(resp *http.Response) error {
-			if !up.inspectResp || resp.Request == nil {
-				return nil
-			}
-			st := stateFrom(resp.Request.Context())
-			if st == nil || st.tx == nil || st.mode == config.ModeOff {
-				return nil
-			}
-			res, err := st.tx.EvaluateResponse(resp, up.maxRespBody, up.inspectRespBody)
-			if err != nil {
-				dp.metrics.IncWAFError()
-				if errors.Is(err, waf.ErrPanic) {
-					dp.metrics.IncWAFPanic()
-					dp.maybeAutoBypass()
-				}
-				return nil // fail open
-			}
-			if !res.Interrupted {
-				return nil
-			}
-			st.result = &res
-			if st.mode == config.ModeBlock {
-				return errResponseBlocked
-			}
-			// detect mode: record the hit but let the response through
-			dp.metrics.IncWouldBlock()
-			st.terminal = "detect"
-			return nil
-		},
+type ctxKey struct{}
 
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			st := stateFrom(r.Context())
-			if errors.Is(err, errResponseBlocked) && st != nil && st.result != nil {
-				dp.metrics.IncBlocked()
-				dp.metrics.IncBlockedResp()
-				st.terminal = "block"
-				writeBlocked(w, *st.result)
-				return
-			}
-			dp.metrics.IncUpstreamErr()
-			if st != nil {
-				st.terminal = "upstream_error"
-			}
-			w.Header().Set("Retry-After", "5")
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = w.Write([]byte("upstream unavailable\n"))
-		},
-
-		Transport: dp.bt,
-	}
-	return up, nil
+func exchangeFrom(ctx context.Context) *exchange {
+	x, _ := ctx.Value(ctxKey{}).(*exchange)
+	return x
 }
 
 func (dp *DataPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
+	rt := dp.rt.Load()
+	x := &exchange{id: rand.Text(), start: time.Now(), rt: rt, rec: &statusRecorder{ResponseWriter: w}}
+	x.clientIP, x.trusted = clientIP(r, rt.trusted)
 	dp.metrics.IncTotal()
 	if r.ContentLength > 0 {
 		dp.metrics.AddBytesIn(r.ContentLength)
 	}
+	// Deferred so that a response aborted halfway, which ReverseProxy signals
+	// with a panic, still leaves a record.
+	defer dp.finish(x, r)
 
-	host := stripPort(r.Host)
-	up := dp.rt.Load().hosts[host]
+	up := rt.hosts[normalizeHost(r.Host)]
 	if up == nil {
-		dp.metrics.IncNoRoute()
-		dp.metrics.RecordVerdict(metrics.VerdictError)
-		dp.log(r, logEntry{action: "no_route", status: http.StatusBadGateway, start: start})
-		http.Error(w, "no upstream configured for this host", http.StatusBadGateway)
+		x.refuse(actionNoRoute, http.StatusBadGateway, "No upstream configured for this host.")
 		return
 	}
+	x.mode = up.mode
 
-	bridged := dp.bypass.Load() || up.bypass
-	doWAF := !bridged && up.mode != config.ModeOff
-	if bridged {
-		dp.metrics.IncBypassed()
-	}
-
-	// Admission control: shed excess load rather than collapse under it.
 	release, ok := dp.admit.Acquire(r.Context())
 	if !ok {
-		dp.metrics.IncQueueRejected()
-		dp.metrics.RecordVerdict(metrics.VerdictShed)
-		dp.log(r, logEntry{action: "queue_rejected", status: http.StatusServiceUnavailable, start: start})
-		w.Header().Set("Retry-After", "2")
-		http.Error(w, "server busy, try again shortly", http.StatusServiceUnavailable)
+		if r.Context().Err() != nil {
+			x.clientClosed()
+			return
+		}
+		x.shed()
 		return
 	}
 	defer release()
 
-	st := &reqState{mode: up.mode}
-
-	// Request-phase WAF. The transaction stays open for the response phase.
-	if doWAF {
-		st.tx = dp.engine.Load().NewTx()
-		defer st.tx.Close()
-
-		res, err := st.tx.EvaluateRequest(r, up.maxReqBody, up.inspectReqBody)
-		switch {
-		case err != nil:
-			dp.metrics.IncWAFError()
-			if errors.Is(err, waf.ErrPanic) {
-				dp.metrics.IncWAFPanic()
-				dp.maybeAutoBypass()
-			}
-			// fail open: fall through and proxy
-
-		case res.Interrupted && up.mode == config.ModeBlock:
-			dp.metrics.IncBlocked()
-			dp.metrics.RecordVerdict(metrics.VerdictBlock)
-			dp.log(r, logEntry{
-				action: "block", phase: "request", status: res.Status,
-				ruleID: res.RuleID, ruleMsg: res.Msg, start: start, mode: up.mode,
-			})
-			writeBlocked(w, res)
+	bridged := dp.bypass.Load() || up.bypass
+	if bridged {
+		dp.metrics.IncBypassed()
+	}
+	if !bridged && up.mode != config.ModeOff {
+		x.tx = dp.engine.Load().NewTx() // closed by finish
+		if !dp.inspectRequest(x, r) {
 			return
-
-		case res.Interrupted:
-			// detect mode: record the match, let the request through
-			dp.metrics.IncWouldBlock()
-			dp.metrics.RecordVerdict(metrics.VerdictDetect)
-			dp.log(r, logEntry{
-				action: "detect", phase: "request", ruleID: res.RuleID,
-				ruleMsg: res.Msg, start: start, mode: up.mode,
-			})
 		}
 	}
 
-	// Health-aware backend selection.
-	target, picked := up.pick(dp.breaker)
-	if !picked {
-		dp.metrics.IncUpstreamErr()
-		dp.metrics.RecordVerdict(metrics.VerdictError)
-		dp.log(r, logEntry{action: "upstream_error", status: http.StatusBadGateway, start: start, mode: up.mode})
-		w.Header().Set("Retry-After", "5")
-		http.Error(w, "upstream unavailable", http.StatusBadGateway)
+	target, ok := up.pick(dp.breaker)
+	if !ok {
+		x.err = errors.New("every backend circuit is open")
+		x.rec.Header().Set("Retry-After", "5")
+		x.refuse(actionUpstreamError, http.StatusBadGateway, "Upstream unavailable.")
 		return
 	}
-	st.target = target
+	x.target = target
 
-	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-	rr := r.WithContext(context.WithValue(r.Context(), stateCtxKey, st))
-	up.proxy.ServeHTTP(rec, rr)
+	if r.Body != nil && r.Body != http.NoBody {
+		x.body = &clientBody{ReadCloser: r.Body}
+		r.Body = x.body
+	}
+	dp.proxy.ServeHTTP(x.rec, r.WithContext(context.WithValue(r.Context(), ctxKey{}, x)))
 
-	dp.metrics.AddBytesOut(rec.bytes)
-
-	// Decide the terminal action: a callback may have already settled it.
-	action, phase := st.terminal, ""
-	switch action {
-	case "block", "detect":
-		phase = "response"
-	case "":
-		action = "allow"
-		if rec.status >= 500 {
-			action = "upstream_error"
+	if x.action == "" {
+		x.action = actionAllow
+		if x.rec.status >= http.StatusInternalServerError {
+			x.action = actionUpstreamError
 		}
 	}
-	switch action {
-	case "block":
-		dp.metrics.RecordVerdict(metrics.VerdictBlock)
-	case "detect":
-		dp.metrics.RecordVerdict(metrics.VerdictDetect)
-	case "upstream_error":
-		dp.metrics.RecordVerdict(metrics.VerdictError)
-	default:
-		dp.metrics.RecordVerdict(metrics.VerdictAllow)
-	}
-
-	e := logEntry{
-		action: action, phase: phase, status: rec.status, backend: target.raw,
-		start: start, bytesOut: rec.bytes, mode: up.mode,
-	}
-	if st.result != nil {
-		e.ruleID, e.ruleMsg = st.result.RuleID, st.result.Msg
-	}
-	dp.log(r, e)
 }
 
-// maybeAutoBypass trips the global bridge once WAF panics exceed the configured
-// threshold, so a persistently broken rule engine cannot keep costing traffic.
+// inspectRequest runs the request phase and reports whether to go on. When it
+// returns false the client has been answered.
+func (dp *DataPlane) inspectRequest(x *exchange, r *http.Request) bool {
+	hasBody := r.Body != nil && r.Body != http.NoBody
+	ctl := http.NewResponseController(x.rec)
+	if hasBody {
+		// The slot is already held here, so a stalled upload has to end.
+		_ = ctl.SetReadDeadline(time.Now().Add(x.rt.readBodyTimeout))
+	}
+	proceed := func() bool {
+		if hasBody {
+			_ = ctl.SetReadDeadline(time.Time{})
+		}
+		return true
+	}
+	res, err := x.tx.EvaluateRequest(r, x.clientIP)
+
+	switch {
+	case errors.Is(err, waf.ErrBodyRead):
+		return dp.refuseUnreadable(x, r, err)
+	case errors.Is(err, waf.ErrBodyTooLarge):
+		res = waf.Result{Interrupted: true, Phase: "request",
+			Status: http.StatusRequestEntityTooLarge, Msg: err.Error()}
+	case errors.Is(err, waf.ErrBusy):
+		x.err = err
+		if r.Context().Err() != nil {
+			x.clientClosed()
+			return false
+		}
+		if x.mode != config.ModeDetect {
+			x.shed()
+			return false
+		}
+		return proceed()
+	case err != nil:
+		if dp.tolerate(x, err) {
+			// Half an evaluation is no basis for judging the response.
+			x.tx.Close()
+			x.tx = nil
+			return proceed()
+		}
+		x.err = err
+		x.refuse(actionWAFError, http.StatusInternalServerError, "Request could not be inspected.")
+		return false
+	}
+	if !res.Interrupted {
+		return proceed()
+	}
+	x.result = &res
+	if x.mode == config.ModeDetect {
+		x.action = actionDetect
+		return proceed()
+	}
+	x.block()
+	return false
+}
+
+// refuseUnreadable answers a request whose body broke off or was malformed.
+// This applies in detect mode too: there is no complete request to forward.
+func (dp *DataPlane) refuseUnreadable(x *exchange, r *http.Request, err error) bool {
+	status := http.StatusBadRequest
+	// Checked first, because net/http cancels the context on a timeout as well.
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		status = http.StatusRequestTimeout
+	} else if r.Context().Err() != nil {
+		x.clientClosed()
+		return false
+	}
+	x.result = &waf.Result{Interrupted: true, Phase: "request", Status: status, Msg: err.Error()}
+	x.rec.Header().Set("Connection", "close")
+	x.block()
+	return false
+}
+
+// tolerate counts an engine failure and reports whether traffic should pass
+// uninspected because of it.
+func (dp *DataPlane) tolerate(x *exchange, err error) bool {
+	dp.metrics.IncWAFError()
+	if errors.Is(err, waf.ErrPanic) {
+		dp.metrics.IncWAFPanic()
+		dp.maybeAutoBypass()
+	}
+	log.Printf("proxy: request %s: %v", x.id, err)
+	return x.rt.failOpen || x.mode == config.ModeDetect
+}
+
+func rewrite(pr *httputil.ProxyRequest) {
+	x := exchangeFrom(pr.In.Context())
+	pr.SetURL(x.target.url)
+	pr.Out.Host = pr.In.Host // backends route on the public name
+
+	// ReverseProxy has already removed the client's forwarding headers. They are
+	// only put back when they come from a trusted proxy.
+	if x.trusted {
+		pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
+	}
+	pr.SetXForwarded()
+	if proto := pr.In.Header.Get("X-Forwarded-Proto"); x.trusted && (proto == "http" || proto == "https") {
+		pr.Out.Header.Set("X-Forwarded-Proto", proto)
+	}
+	pr.Out.Header.Set("X-Real-Ip", x.clientIP)
+	pr.Out.Header.Set("X-Request-Id", x.id)
+
+	if x.tx != nil && x.rt.inspectRespBody {
+		// Compressed replies cannot be inspected. Without this header the
+		// transport negotiates gzip itself and hands over plain text.
+		pr.Out.Header.Del("Accept-Encoding")
+	}
+}
+
+func (dp *DataPlane) inspectResponse(resp *http.Response) error {
+	x := exchangeFrom(resp.Request.Context())
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		x.rec.status = resp.StatusCode // the hijacked connection bypasses WriteHeader
+	}
+	if x.tx == nil || !x.rt.inspectResp || x.result != nil {
+		return nil
+	}
+	res, err := x.tx.EvaluateResponse(resp)
+	switch {
+	case errors.Is(err, waf.ErrBodyRead):
+		return err
+	case err != nil:
+		if dp.tolerate(x, err) {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", errNotInspected, err)
+	case !res.Interrupted:
+		return nil
+	}
+	x.result = &res
+	if x.mode == config.ModeDetect {
+		x.action = actionDetect
+		return nil
+	}
+	return errResponseBlocked
+}
+
+func (dp *DataPlane) handleProxyError(_ http.ResponseWriter, r *http.Request, err error) {
+	x := exchangeFrom(r.Context())
+	switch {
+	case errors.Is(err, errResponseBlocked):
+		x.block()
+	case errors.Is(err, errNotInspected):
+		x.err = err
+		x.refuse(actionWAFError, http.StatusInternalServerError, "Response could not be inspected.")
+	case x.clientFailed(r.Context()):
+		x.err = err
+		x.clientClosed()
+	default:
+		x.err = err
+		x.rec.Header().Set("Retry-After", "5")
+		x.refuse(actionUpstreamError, http.StatusBadGateway, "Upstream unavailable.")
+	}
+}
+
+// refuse answers the client directly.
+func (x *exchange) refuse(action string, status int, text string) {
+	x.action, x.status = action, status
+	h := x.rec.Header()
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "no-store")
+	x.rec.WriteHeader(status)
+	fmt.Fprintf(x.rec, "%s\nReference: %s\n", text, x.id)
+}
+
+func (x *exchange) shed() {
+	x.rec.Header().Set("Retry-After", "2")
+	x.refuse(actionQueueRejected, http.StatusServiceUnavailable, "Server busy, try again shortly.")
+}
+
+// block refuses with the verdict in x.result. The rule stays out of the reply,
+// where it would tell an attacker what to work around; the reference finds it in
+// the log.
+func (x *exchange) block() {
+	if x.result.Location != "" {
+		x.rec.Header().Set("Location", x.result.Location)
+	}
+	text := "Request blocked."
+	if x.result.Status == http.StatusRequestEntityTooLarge {
+		text = "Request body too large."
+	}
+	x.refuse(actionBlock, x.result.Status, text)
+}
+
+func (x *exchange) clientClosed() {
+	x.action, x.status = actionClientClosed, statusClientClosed
+	// Usually nobody is left to read this. It covers a client that stopped
+	// sending but still listens.
+	x.rec.WriteHeader(http.StatusBadRequest)
+}
+
+func (x *exchange) clientFailed(ctx context.Context) bool {
+	return ctx.Err() != nil || (x.body != nil && x.body.failed.Load())
+}
+
+// finish counts and logs the outcome, exactly once per request.
+func (dp *DataPlane) finish(x *exchange, r *http.Request) {
+	defer x.tx.Close()
+	if x.action == "" { // the response was aborted halfway
+		x.action = actionUpstreamError
+		if x.clientFailed(r.Context()) {
+			x.action = actionClientClosed
+		}
+	}
+	dp.metrics.AddBytesOut(x.rec.bytes)
+	switch x.action {
+	case actionAllow:
+		dp.metrics.RecordVerdict(metrics.VerdictAllow)
+	case actionDetect:
+		dp.metrics.IncWouldBlock()
+		dp.metrics.RecordVerdict(metrics.VerdictDetect)
+	case actionBlock:
+		dp.metrics.IncBlocked()
+		if x.result.Phase == "response" {
+			dp.metrics.IncBlockedResp()
+		}
+		dp.metrics.RecordVerdict(metrics.VerdictBlock)
+	case actionQueueRejected:
+		dp.metrics.IncQueueRejected()
+		dp.metrics.RecordVerdict(metrics.VerdictShed)
+	case actionNoRoute:
+		dp.metrics.IncNoRoute()
+		dp.metrics.RecordVerdict(metrics.VerdictError)
+	case actionUpstreamError:
+		dp.metrics.IncUpstreamErr()
+		dp.metrics.RecordVerdict(metrics.VerdictError)
+	case actionWAFError:
+		dp.metrics.RecordVerdict(metrics.VerdictError)
+	}
+
+	e := logstore.Event{
+		Time:      x.start.UTC(),
+		RequestID: x.id,
+		ClientIP:  x.clientIP,
+		Host:      r.Host,
+		Method:    r.Method,
+		Path:      r.URL.Path,
+		Query:     logstore.RedactQuery(r.URL.RawQuery, x.rt.redact),
+		UserAgent: r.UserAgent(),
+		Action:    x.action,
+		Rules:     x.tx.Matches(),
+		Status:    x.status,
+		LatencyMs: float64(time.Since(x.start).Microseconds()) / 1000,
+		BytesIn:   max(r.ContentLength, 0),
+		BytesOut:  x.rec.bytes,
+		WAFMode:   x.mode,
+	}
+	if e.Status == 0 {
+		e.Status = x.rec.status
+	}
+	if x.result != nil {
+		e.Phase, e.RuleID, e.RuleMsg = x.result.Phase, x.result.RuleID, x.result.Msg
+	}
+	if x.target != nil {
+		e.Backend = x.target.raw
+	}
+	if x.err != nil {
+		e.Error = x.err.Error()
+	}
+	dp.logger.Log(e)
+}
+
+// RedirectToHTTPS answers plaintext requests for a configured host with a
+// redirect. Other hosts are refused, so the Host header cannot steer it.
+func (dp *DataPlane) RedirectToHTTPS(w http.ResponseWriter, r *http.Request) {
+	host := normalizeHost(r.Host)
+	if dp.rt.Load().hosts[host] == nil {
+		http.Error(w, "No upstream configured for this host.", http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Location", "https://"+host+r.URL.RequestURI())
+	w.WriteHeader(http.StatusPermanentRedirect)
+}
+
+// maybeAutoBypass opens the global bridge once WAF panics reach the configured
+// threshold.
 func (dp *DataPlane) maybeAutoBypass() {
 	n := dp.cfg.Get().WAF.AutoBypassOnPanics
 	if n > 0 && dp.metrics.WAFPanics() >= int64(n) && dp.bypass.CompareAndSwap(false, true) {
-		log.Printf("gowafyourself: auto-enabled global bridge after %d WAF panics", dp.metrics.WAFPanics())
+		log.Printf("proxy: bridge opened automatically after %d WAF panics", dp.metrics.WAFPanics())
 	}
 }
 
@@ -376,53 +551,8 @@ func (dp *DataPlane) maybeAutoBypass() {
 func (dp *DataPlane) SetBypass(on bool) { dp.bypass.Store(on) }
 func (dp *DataPlane) GetBypass() bool   { return dp.bypass.Load() }
 
-type logEntry struct {
-	action   string
-	phase    string
-	status   int
-	backend  string
-	ruleID   int
-	ruleMsg  string
-	start    time.Time
-	bytesOut int64
-	mode     string
-}
-
-func (dp *DataPlane) log(r *http.Request, e logEntry) {
-	dp.logger.Log(logstore.Event{
-		Time:       e.start,
-		RemoteAddr: r.RemoteAddr,
-		Host:       r.Host,
-		Method:     r.Method,
-		Path:       r.URL.Path,
-		Query:      r.URL.RawQuery,
-		UserAgent:  r.UserAgent(),
-		Action:     e.action,
-		Phase:      e.phase,
-		RuleID:     e.ruleID,
-		RuleMsg:    e.ruleMsg,
-		Status:     e.status,
-		Backend:    e.backend,
-		LatencyMs:  time.Since(e.start).Milliseconds(),
-		BytesIn:    r.ContentLength,
-		BytesOut:   e.bytesOut,
-		WAFMode:    e.mode,
-	})
-}
-
-func writeBlocked(w http.ResponseWriter, res waf.Result) {
-	status := res.Status
-	if status == 0 {
-		status = http.StatusForbidden
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.WriteHeader(status)
-	fmt.Fprintf(w, "Request blocked by WAF (rule %d)\n", res.RuleID)
-}
-
-// breakerTransport records each upstream outcome into the circuit breaker,
-// keyed by target, so one sick backend does not condemn its healthy siblings.
-// A transport error or a 5xx counts as a failure.
+// breakerTransport records each upstream outcome into the circuit breaker. A
+// transport error or a 5xx counts as a failure, unless the client caused it.
 type breakerTransport struct {
 	base http.RoundTripper
 	br   *breaker.Group
@@ -430,31 +560,50 @@ type breakerTransport struct {
 
 func (t *breakerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(req)
-	ok := err == nil && (resp == nil || resp.StatusCode < 500)
-	t.br.Record(backendKey(req.URL), ok)
+	key := backendKey(req.URL)
+	if err != nil && exchangeFrom(req.Context()).clientFailed(req.Context()) {
+		t.br.Abandon(key)
+		return resp, err
+	}
+	t.br.Record(key, err == nil && resp.StatusCode < http.StatusInternalServerError)
 	return resp, err
 }
 
-// statusRecorder captures the response status and byte count while delegating to
-// the underlying ResponseWriter. Flusher and Hijacker are preserved so streaming
-// and websocket upgrades keep working through the proxy.
-type statusRecorder struct {
-	http.ResponseWriter
-	status      int
-	bytes       int64
-	wroteHeader bool
+// clientBody remembers whether reading from the client failed, which the
+// transport would otherwise report as if the backend had.
+type clientBody struct {
+	io.ReadCloser
+	failed atomic.Bool
 }
 
+func (b *clientBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		b.failed.Store(true)
+	}
+	return n, err
+}
+
+// statusRecorder captures the response status and byte count. Unwrap is what
+// keeps flushing and connection upgrades working through it.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
 func (s *statusRecorder) WriteHeader(code int) {
-	if !s.wroteHeader {
+	// Informational responses can precede the real one.
+	if s.status == 0 && code >= http.StatusOK {
 		s.status = code
-		s.wroteHeader = true
 	}
 	s.ResponseWriter.WriteHeader(code)
 }
 
 func (s *statusRecorder) Write(b []byte) (int, error) {
-	if !s.wroteHeader {
+	if s.status == 0 {
 		s.WriteHeader(http.StatusOK)
 	}
 	n, err := s.ResponseWriter.Write(b)
@@ -462,25 +611,67 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func (s *statusRecorder) Flush() {
-	if f, ok := s.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
+type bufferPool struct{ p sync.Pool }
+
+func (b *bufferPool) Get() []byte {
+	if v, ok := b.p.Get().(*[]byte); ok {
+		return *v
 	}
+	return make([]byte, 32<<10)
 }
 
-func (s *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := s.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
+func (b *bufferPool) Put(buf []byte) { b.p.Put(&buf) }
+
+// clientIP returns the address of the client and whether the direct peer is a
+// trusted proxy. X-Forwarded-For is walked from the right, the end that trusted
+// proxies append to, so entries a client made up are never reached.
+func clientIP(r *http.Request, trusted []netip.Prefix) (ip string, viaTrusted bool) {
+	peer, ok := parseIP(r.RemoteAddr)
+	if !ok {
+		return r.RemoteAddr, false
 	}
-	return nil, nil, http.ErrNotSupported
+	if !containsIP(trusted, peer) {
+		return peer.String(), false
+	}
+	client := peer
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop, ok := parseIP(strings.TrimSpace(hops[i]))
+		if !ok {
+			break
+		}
+		client = hop
+		if !containsIP(trusted, hop) {
+			break
+		}
+	}
+	return client.String(), true
 }
 
-func stripPort(hostport string) string {
-	if hostport == "" {
-		return ""
+func parseIP(s string) (netip.Addr, bool) {
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap(), true
 	}
-	if host, _, err := net.SplitHostPort(hostport); err == nil {
-		return strings.ToLower(host)
-	}
-	return strings.ToLower(hostport)
+	a, err := netip.ParseAddr(s)
+	return a.Unmap(), err == nil
 }
+
+func containsIP(prefixes []netip.Prefix, ip netip.Addr) bool {
+	for _, p := range prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeHost reduces a Host header to the form routes are keyed by.
+func normalizeHost(hostport string) string {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }

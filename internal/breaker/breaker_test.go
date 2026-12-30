@@ -1,11 +1,12 @@
 package breaker
 
 import (
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/example/gowafyourself/internal/config"
-	"github.com/example/gowafyourself/internal/metrics"
+	"github.com/dboudreau00/GoWAF/internal/config"
+	"github.com/dboudreau00/GoWAF/internal/metrics"
 )
 
 func testConfig() config.BreakerConfig {
@@ -74,9 +75,8 @@ func TestIsolatedErrorDoesNotTrip(t *testing.T) {
 	}
 }
 
-// TestHalfOpenProbeCloses is the regression test for the bug the model caught:
-// a successful probe must close the breaker outright, even though the stale
-// pre-cooldown window is still full of failures.
+// A successful probe must close the breaker outright, even though the window
+// from before the cooldown is still full of failures.
 func TestHalfOpenProbeCloses(t *testing.T) {
 	g := newGroup(t, testConfig())
 	for i := 0; i < 10; i++ {
@@ -99,24 +99,6 @@ func TestHalfOpenProbeCloses(t *testing.T) {
 	if got := g.State(backend); got != "closed" {
 		t.Fatalf("state = %q, want closed; a healthy probe must re-close the breaker "+
 			"despite the stale failure window", got)
-	}
-}
-
-func TestHalfOpenFailureReopens(t *testing.T) {
-	g := newGroup(t, testConfig())
-	for i := 0; i < 10; i++ {
-		g.Record(backend, false)
-	}
-	time.Sleep(70 * time.Millisecond)
-	if !g.Allow(backend) {
-		t.Fatal("probe should be permitted")
-	}
-	g.Record(backend, false)
-	if got := g.State(backend); got != "open" {
-		t.Fatalf("state = %q, want open after a failed probe", got)
-	}
-	if g.Allow(backend) {
-		t.Fatal("a failed probe must restart the cooldown")
 	}
 }
 
@@ -153,16 +135,117 @@ func TestDisabledAlwaysAllows(t *testing.T) {
 	}
 }
 
-func TestUpdateConfigResetsState(t *testing.T) {
+func TestAbandonIsNotAFailure(t *testing.T) {
 	g := newGroup(t, testConfig())
-	for i := 0; i < 10; i++ {
+	for range 50 {
+		g.Allow(backend)
+		g.Abandon(backend)
+	}
+	if got := g.State(backend); got != "closed" {
+		t.Fatalf("state = %q, want closed", got)
+	}
+}
+
+func TestUpdateConfig(t *testing.T) {
+	g := newGroup(t, testConfig())
+	for range 10 {
 		g.Record(backend, false)
 	}
-	if g.State(backend) != "open" {
-		t.Fatal("precondition: breaker should be open")
-	}
 	g.UpdateConfig(testConfig())
+	if got := g.State(backend); got != "open" {
+		t.Fatalf("state = %q, want open: an unchanged config must not reset circuits", got)
+	}
+	cfg := testConfig()
+	cfg.WindowSize = 20
+	g.UpdateConfig(cfg)
 	if got := g.State(backend); got != "closed" {
-		t.Fatalf("state = %q, want closed; reconfiguring should clear breaker state", got)
+		t.Fatalf("state = %q, want closed after new settings", got)
+	}
+}
+
+func TestRetainForgetsRemovedBackends(t *testing.T) {
+	m := metrics.New()
+	g := NewGroup(testConfig(), m)
+	g.Record(backend, true)
+	g.Record("http://gone", true)
+	g.Retain(map[string]bool{backend: true})
+	if got := m.Snapshot().Breakers; len(got) != 1 || got[backend] != "closed" {
+		t.Fatalf("breakers = %v, want only %s", got, backend)
+	}
+}
+
+func TestConcurrentUse(t *testing.T) {
+	g := newGroup(t, testConfig())
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for n := range 200 {
+				if g.Allow(backend) {
+					g.Record(backend, n%3 == 0)
+				}
+				cfg := testConfig()
+				cfg.WindowSize = 10 + i
+				g.UpdateConfig(cfg)
+				g.State(backend)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// tripped returns an open breaker and the time its cooldown ends. These tests
+// pass the time in, so a slow machine cannot change their outcome.
+func tripped(t *testing.T) (b *breaker, probeAt time.Time) {
+	t.Helper()
+	b = newBreaker(10, 0.5, 5, time.Minute)
+	now := time.Now()
+	for range 10 {
+		b.record(false, now)
+	}
+	if b.currentState() != Open || b.allow(now.Add(59*time.Second)) {
+		t.Fatal("precondition: the breaker should be open and cooling down")
+	}
+	return b, now.Add(time.Minute)
+}
+
+func TestHalfOpenFailureReopens(t *testing.T) {
+	b, now := tripped(t)
+	if !b.allow(now) {
+		t.Fatal("probe should be permitted")
+	}
+	if got := b.record(false, now); got != Open {
+		t.Fatalf("state = %v, want open after a failed probe", got)
+	}
+	if b.allow(now.Add(59 * time.Second)) {
+		t.Fatal("a failed probe must restart the cooldown")
+	}
+}
+
+func TestHalfOpenAllowsOneProbe(t *testing.T) {
+	b, now := tripped(t)
+	allowed := 0
+	for range 100 {
+		if b.allow(now) {
+			allowed++
+		}
+	}
+	if allowed != 1 {
+		t.Fatalf("%d requests reached a backend that is being probed, want 1", allowed)
+	}
+	if !b.allow(now.Add(time.Minute)) {
+		t.Fatal("a probe that never reports back should be replaced after another cooldown")
+	}
+}
+
+func TestAbandonedProbeIsRetried(t *testing.T) {
+	b, now := tripped(t)
+	if !b.allow(now) {
+		t.Fatal("probe should be permitted")
+	}
+	if got := b.abandon(); got != Open {
+		t.Fatalf("state = %v, want open: an abandoned probe proves nothing", got)
+	}
+	if !b.allow(now) {
+		t.Fatal("the next request should probe right away")
 	}
 }

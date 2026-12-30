@@ -2,15 +2,24 @@
   "listen": {
     "http": ":8080",
     "https": "",
-    "panel": "127.0.0.1:9000"
+    "panel": "127.0.0.1:9000",
+    "trustedProxies": []
   },
   "tls": {
     "mode": "off",
     "certFile": "",
     "keyFile": "",
-    "acmeEmail": "you@example.com",
+    "redirectHttp": false,
+    "acmeEmail": "",
     "acmeStaging": true,
+    "acmeDirectory": "",
     "acmeCacheDir": "./certs"
+  },
+  "timeouts": {
+    "readHeaderMs": 10000,
+    "readBodyMs": 30000,
+    "idleMs": 120000,
+    "upstreamHeaderMs": 60000
   },
   "upstreams": [
     {
@@ -37,21 +46,28 @@
     "mode": "block",
     "inspectBody": true,
     "maxBodyBytes": 1048576,
+    "maxTextBytes": 131072,
+    "bodyLimitAction": "reject",
     "inspectResponse": false,
     "inspectResponseBody": false,
     "maxResponseBodyBytes": 524288,
     "outboundAnomalyThreshold": 0,
     "paranoiaLevel": 1,
     "anomalyThreshold": 5,
+    "allowedMethods": ["GET", "HEAD", "POST", "OPTIONS", "PUT", "PATCH", "DELETE"],
+    "exclusionsPath": "rules/exclusions.conf",
     "customRulesPath": "rules/custom.conf",
+    "failOpen": false,
     "autoBypassOnPanics": 0
   },
   "logging": {
     "sink": "disk",
     "diskPath": "./logs/events.jsonl",
     "rotateMB": 100,
+    "maxFiles": 10,
     "flushIntervalMs": 1000,
     "bufferSize": 4096,
+    "redactParams": [],
     "s3": {
       "bucket": "",
       "region": "us-east-1",
@@ -66,6 +82,6 @@
   "panel": {
     "enabled": true,
     "user": "admin",
-    "pass": "change-me-please"
+    "pass": "env:GOWAF_PANEL_PASS"
   }
 }
