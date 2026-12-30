@@ -91,7 +91,7 @@ func TestPickRoundRobins(t *testing.T) {
 func TestPickSkipsOpenBreakers(t *testing.T) {
 	up := mustUpstream(t, "http://a:1", "http://b:2")
 	g := breaker.NewGroup(config.BreakerConfig{
-		Enabled: true, WindowSize: 10, ErrorThreshold: 0.5, CooldownMs: 60000, MinRequests: 5,
+		Enabled: true, WindowSize: 10, WindowMs: 60000, ErrorThreshold: 0.5, CooldownMs: 60000, MinRequests: 5,
 	}, metrics.New())
 
 	// Drive the first backend's circuit open.
@@ -116,7 +116,7 @@ func TestPickSkipsOpenBreakers(t *testing.T) {
 func TestPickFailsWhenAllOpen(t *testing.T) {
 	up := mustUpstream(t, "http://a:1", "http://b:2")
 	g := breaker.NewGroup(config.BreakerConfig{
-		Enabled: true, WindowSize: 10, ErrorThreshold: 0.5, CooldownMs: 60000, MinRequests: 5,
+		Enabled: true, WindowSize: 10, WindowMs: 60000, ErrorThreshold: 0.5, CooldownMs: 60000, MinRequests: 5,
 	}, metrics.New())
 	for i := 0; i < 10; i++ {
 		g.Record("http://a:1", false)
