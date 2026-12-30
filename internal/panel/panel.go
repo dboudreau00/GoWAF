@@ -7,7 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -24,8 +24,8 @@ import (
 	"github.com/dboudreau00/GoWAF/internal/metrics"
 )
 
-//go:embed console.html
-var consoleHTML string
+//go:embed console.html console.css console.js
+var consoleFiles embed.FS
 
 // BypassController is the slice of the data plane needed to work the bridge.
 type BypassController interface {
@@ -64,7 +64,7 @@ func New(mgr *config.Manager, m *metrics.Metrics, bypass BypassController,
 		capacity: capacity,
 		logger:   logger,
 		apply:    apply,
-		tmpl:     template.Must(template.New("console").Parse(consoleHTML)),
+		tmpl:     template.Must(template.ParseFS(consoleFiles, "console.html", "console.css", "console.js")),
 	}
 }
 
