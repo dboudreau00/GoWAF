@@ -103,8 +103,16 @@ Without this, every request appears to come from the load balancer. With it, the
 address is read from `X-Forwarded-For`, starting at the end that your own proxies write.
 List only addresses you control: anyone on the list can claim to be any client.
 
+**Health checks.** Load balancers usually check by IP address, which matches no upstream host
+and would get a 502. Set `listen.healthPath` to something like `/lb-health` and point the check
+there. It answers without a login, a log record or a rule.
+
 Backends receive `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-Ip` and
 `X-Request-Id`. Values a client sends for these are removed.
+
+**Keep-alive.** GoWAF reuses idle connections to a backend for up to 90 seconds. Give backends a
+longer keep-alive timeout (Node.js closes after 5 seconds by default). Otherwise a POST can now
+and then reach a connection that is just closing, and get a 502.
 
 **Close the back door.** A WAF only helps if the backends cannot be reached around it.
 Restrict them with a firewall rule or a private network.
@@ -122,8 +130,9 @@ address is locked out for five minutes.
 
 ## Logs
 
-Records go to `/var/log/gowaf/events.jsonl`, are rotated at `rotateMB`, and the newest
-`maxFiles` are kept. The fields that matter most:
+Records go to `/var/log/gowaf/events.jsonl`, at about 400 bytes per request. They are rotated at
+`rotateMB`, and the newest `maxFiles` are kept: 300 MB in all by default. External tools such as
+logrotate work too. When the disk is full, traffic continues and the lost records are counted. The fields that matter most:
 
 | Field | |
 |---|---|
@@ -147,10 +156,12 @@ sudo grep FVSN3BXJPBIH7UT7G7H3ZU3T77 /var/log/gowaf/events.jsonl | jq
 
 - **CPU is the limit.** Count on roughly 250 requests per second per core for short
   requests, and test with your own traffic.
-- **Memory.** Set `GOMEMLIMIT` to about 80% of what the container may use. Uploads are
-  buffered up to `maxBodyBytes` each, for at most `maxConcurrent` requests at a time.
-- **Uploads.** The defaults allow 1 MiB per body and 128 KiB of text. For larger files, raise
-  `maxBodyBytes`. Raising `maxTextBytes` costs about 0.8 s of CPU per 128 KiB.
+- **Memory.** About 70 MB when idle. Request bodies add up to 1.6 times `maxBufferBytes`, so the
+  defaults fit in 512 MB. Set `GOMEMLIMIT` to about 80% of what the container may use.
+- **Large uploads** are held in memory while they are checked. For files of 40 MB, raise
+  `maxBodyBytes` and plan for about 180 MB per upload, or set `waf` to `off` on a separate host
+  that only takes uploads.
+- **Limits.** The defaults allow 1 MiB per body and 128 KiB of text. Raising `maxTextBytes` costs about 0.8 s of CPU per 128 KiB.
 - **More than one instance** works without coordination. The effective concurrency limit is
   then `maxConcurrent` times the number of instances.
 
@@ -162,7 +173,7 @@ sudo grep FVSN3BXJPBIH7UT7G7H3ZU3T77 /var/log/gowaf/events.jsonl | jq
 3. False positives have exclusions ([TUNING.md](TUNING.md)).
 4. Backends refuse connections that do not come from the proxy.
 5. `trustedProxies` matches what is really in front, or is empty.
-6. The console cannot be reached from the internet.
+6. The console cannot be reached from the internet, and the load balancer uses `healthPath`.
 7. `acmeStaging` is `false`.
 8. Something watches `/healthz` and the `block` and `upstream_error` counts in the log.
 9. You have tried the bridge, the switch that takes the WAF out of the path, before you need it.
