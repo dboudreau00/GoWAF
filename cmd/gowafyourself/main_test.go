@@ -304,3 +304,36 @@ func TestLogFormat(t *testing.T) {
 		}
 	}
 }
+
+func TestRelativePathsStartAtTheConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(t.TempDir()) // restores the working directory afterwards
+	writeFile(t, filepath.Join(dir, "extra.conf"), blockSecret)
+	path := writeFile(t, filepath.Join(dir, "config.json"),
+		`{"upstreams":[{"host":"a","target":"http://b"}],"waf":{"customRulesPath":"extra.conf"}}`)
+	if err := enterConfigDir(&path); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(path); err != nil {
+		t.Errorf("started from another folder: %v", err)
+	}
+}
+
+func TestHealthPath(t *testing.T) {
+	in := start(t, func(c *config.Config) { c.Listen.HealthPath = "/lb-check" })
+	get := func(path string) (int, string) {
+		resp, err := http.Get("http://" + in.addr["http"] + path) // by address, as a load balancer does
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if s, b := get("/lb-check"); s != 200 || b != "ok\n" {
+		t.Errorf("health path: %d %q", s, b)
+	}
+	if s, _ := get("/lb-check/x"); s != http.StatusBadGateway {
+		t.Errorf("any other path by address: %d, want 502", s)
+	}
+}

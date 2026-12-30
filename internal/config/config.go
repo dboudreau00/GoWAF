@@ -39,6 +39,10 @@ type ListenConfig struct {
 	// Peers whose X-Forwarded-For is believed. Leave empty when clients connect
 	// directly: anyone listed here can choose the client IP that gets logged.
 	TrustedProxies []string `json:"trustedProxies"`
+
+	// Optional path that is answered with "ok" on the traffic ports, for load
+	// balancers. They check by address, which matches no upstream host.
+	HealthPath string `json:"healthPath"`
 }
 
 // TLSConfig selects how the HTTPS listener obtains certificates.
@@ -117,6 +121,7 @@ type WAFConfig struct {
 	InspectBody     bool   `json:"inspectBody"`     // buffer & inspect request bodies
 	MaxBodyBytes    int64  `json:"maxBodyBytes"`    // cap on buffered request body (bytes)
 	MaxTextBytes    int64  `json:"maxTextBytes"`    // cap on body text run through the rules; uploaded files do not count
+	MaxBufferBytes  int64  `json:"maxBufferBytes"`  // cap on all request bodies held in memory at once
 	BodyLimitAction string `json:"bodyLimitAction"` // reject|partial
 
 	// Response-phase inspection. Body inspection additionally buffers up to
@@ -131,6 +136,8 @@ type WAFConfig struct {
 	AllowedMethods   []string `json:"allowedMethods"`   // empty = CRS default (GET HEAD POST OPTIONS)
 	ExclusionsPath   string   `json:"exclusionsPath"`   // optional SecLang file loaded before the CRS
 	CustomRulesPath  string   `json:"customRulesPath"`  // optional SecLang file loaded after the CRS
+
+	AllowedContentTypes []string `json:"allowedContentTypes"` // accepted besides forms, uploads, XML and JSON
 
 	FailOpen           bool `json:"failOpen"`           // forward uninspected when the engine itself errors
 	AutoBypassOnPanics int  `json:"autoBypassOnPanics"` // if >0, open the bridge after N WAF panics
@@ -183,7 +190,11 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
+	// Set before decoding, so that a setting that is left out is not off.
 	var c Config
+	c.WAF.InspectBody = true
+	c.Breaker.Enabled = true
+	c.Logging.RotateMB, c.Logging.MaxFiles = 50, 5
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
@@ -260,6 +271,7 @@ func (c *Config) applyDefaults() {
 	defaultStr(&c.WAF.BodyLimitAction, BodyLimitReject)
 	defaultInt(&c.WAF.MaxBodyBytes, 1<<20)
 	defaultInt(&c.WAF.MaxTextBytes, 128<<10)
+	defaultInt(&c.WAF.MaxBufferBytes, max(128<<20, 2*c.WAF.MaxBodyBytes))
 	defaultInt(&c.WAF.MaxResponseBodyBytes, 512<<10)
 	if c.WAF.InspectResponseBody {
 		c.WAF.InspectResponse = true
@@ -294,7 +306,10 @@ const maxBodyLimit = 1 << 30
 // Keep in step with admission.MaxCapacity, which this package does not import.
 const maxConcurrentCeiling = 65536
 
-var methodToken = regexp.MustCompile(`^[A-Z]+$`)
+var (
+	methodToken = regexp.MustCompile(`^[A-Z]+$`)
+	mediaType   = regexp.MustCompile(`^[a-z0-9][a-z0-9!#&^_.+-]*/[a-z0-9][a-z0-9!#&^_.+-]*$`)
+)
 
 // Validate performs sanity checks that would otherwise surface as confusing
 // runtime failures.
@@ -315,6 +330,9 @@ func (c *Config) Validate() error {
 	}
 	if _, err := c.Listen.TrustedPrefixes(); err != nil {
 		return err
+	}
+	if p := c.Listen.HealthPath; p != "" && (!strings.HasPrefix(p, "/") || strings.ContainsAny(p, "?#% ")) {
+		return fmt.Errorf("config: listen.healthPath must be a plain path such as /healthz, got %q", p)
 	}
 	if err := c.TLS.validate(c.Listen); err != nil {
 		return err
@@ -414,6 +432,14 @@ func (w WAFConfig) validate() error {
 	}
 	if w.MaxBodyBytes >= maxBodyLimit || w.MaxResponseBodyBytes >= maxBodyLimit {
 		return fmt.Errorf("config: waf body limits must be below %d bytes", maxBodyLimit)
+	}
+	if w.MaxBufferBytes < w.MaxBodyBytes {
+		return errors.New("config: waf.maxBufferBytes must be at least waf.maxBodyBytes")
+	}
+	for _, ct := range w.AllowedContentTypes {
+		if !mediaType.MatchString(ct) {
+			return fmt.Errorf("config: waf.allowedContentTypes has invalid type %q (want lower case, without parameters)", ct)
+		}
 	}
 	for _, m := range w.AllowedMethods {
 		if !methodToken.MatchString(m) {

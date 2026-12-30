@@ -49,20 +49,20 @@ func (d *diskSink) open() error {
 }
 
 func (d *diskSink) Write(evts []Event) error {
-	if d.f == nil {
-		if err := d.open(); err != nil {
-			return err
-		}
+	if err := d.follow(); err != nil {
+		return err
 	}
 	d.buf.Reset()
 	if err := encodeLines(&d.buf, evts); err != nil {
 		return err
 	}
-	n, err := d.f.Write(d.buf.Bytes())
-	d.size += int64(n)
-	if err != nil {
+	if _, err := d.f.Write(d.buf.Bytes()); err != nil {
+		// On a full disk part of a line may have made it. Without this the next
+		// record would be glued to it.
+		_ = d.f.Truncate(d.size)
 		return fmt.Errorf("logstore/disk: %w", err)
 	}
+	d.size += int64(d.buf.Len())
 	if d.rotateBytes > 0 && d.size >= d.rotateBytes {
 		// The events are already on disk, so a failed rotation loses nothing.
 		if err := d.rotate(); err != nil {
@@ -70,6 +70,21 @@ func (d *diskSink) Write(evts []Event) error {
 		}
 	}
 	return nil
+}
+
+// follow makes sure the open file is the one at path. Another tool may have
+// deleted, moved or emptied it, and writes would go nowhere anyone looks.
+func (d *diskSink) follow() error {
+	if d.f != nil {
+		have, err := d.f.Stat()
+		if want, werr := os.Stat(d.path); err == nil && werr == nil && os.SameFile(have, want) {
+			d.size = want.Size()
+			return nil
+		}
+		_ = d.f.Close()
+		d.f = nil
+	}
+	return d.open()
 }
 
 const rotatedStamp = "20060102-150405.000000000"

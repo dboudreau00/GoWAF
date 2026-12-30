@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,12 +94,13 @@ func backendKey(u *url.URL) string { return u.Scheme + "://" + u.Host }
 
 // pick selects the next healthy backend (round-robin), consulting the breaker.
 // It returns false when every circuit is open and none is ready to probe.
-func (up *upstream) pick(g *breaker.Group) (*backendTarget, bool) {
+// Backends in tried are passed over.
+func (up *upstream) pick(g *breaker.Group, tried ...*backendTarget) (*backendTarget, bool) {
 	n := uint32(len(up.targets))
 	start := up.rr.Add(1) % n
 	for i := range n {
 		t := up.targets[(start+i)%n]
-		if g.Allow(backendKey(t.url)) {
+		if !slices.Contains(tried, t) && g.Allow(backendKey(t.url)) {
 			return t, true
 		}
 	}
@@ -181,7 +183,9 @@ type exchange struct {
 	rt       *runtimeState
 	mode     string
 	tx       *waf.Tx
+	up       *upstream
 	target   *backendTarget
+	route    url.URL // the outgoing URL before a backend was put into it
 	body     *clientBody
 	rec      *statusRecorder
 
@@ -215,7 +219,7 @@ func (dp *DataPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		x.refuse(actionNoRoute, http.StatusBadGateway, "No upstream configured for this host.")
 		return
 	}
-	x.mode = up.mode
+	x.up, x.mode = up, up.mode
 
 	release, ok := dp.admit.Acquire(r.Context())
 	if !ok {
@@ -285,6 +289,11 @@ func (dp *DataPlane) inspectRequest(x *exchange, r *http.Request) bool {
 	case errors.Is(err, waf.ErrBodyTooLarge):
 		res = waf.Result{Interrupted: true, Phase: "request",
 			Status: http.StatusRequestEntityTooLarge, Msg: err.Error()}
+	case errors.Is(err, waf.ErrBufferFull):
+		x.err = err
+		x.rec.Header().Set("Connection", "close")
+		x.shed()
+		return false
 	case errors.Is(err, waf.ErrBusy):
 		x.err = err
 		if r.Context().Err() != nil {
@@ -350,6 +359,7 @@ func (dp *DataPlane) tolerate(x *exchange, err error) bool {
 
 func rewrite(pr *httputil.ProxyRequest) {
 	x := exchangeFrom(pr.In.Context())
+	x.route = *pr.Out.URL
 	pr.SetURL(x.target.url)
 	pr.Out.Host = pr.In.Host // backends route on the public name
 
@@ -558,9 +568,56 @@ type breakerTransport struct {
 }
 
 func (t *breakerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	x := exchangeFrom(req.Context())
+	resp, err := t.send(x, req)
+	// A backend that cannot be connected to has received nothing, so any request
+	// can go to another one, as long as its body can be sent from the start.
+	for tried := []*backendTarget{x.target}; isDialError(err) && !x.clientFailed(req.Context()); tried = append(tried, x.target) {
+		if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
+			break
+		}
+		next, ok := x.up.pick(t.br, tried...)
+		if !ok {
+			break
+		}
+		again, cerr := x.retarget(req, next)
+		if cerr != nil {
+			t.br.Abandon(backendKey(next.url))
+			break
+		}
+		x.target = next
+		resp, err = t.send(x, again)
+	}
+	return resp, err
+}
+
+// retarget copies an outgoing request and points it at another backend.
+func (x *exchange) retarget(req *http.Request, to *backendTarget) (*http.Request, error) {
+	out := req.Clone(req.Context())
+	u := x.route
+	out.URL = &u
+	(&httputil.ProxyRequest{Out: out}).SetURL(to.url)
+	out.Host = req.Host // SetURL clears it
+	if req.GetBody != nil {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		out.Body = body
+	}
+	return out, nil
+}
+
+func isDialError(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// send makes one attempt and records its outcome.
+func (t *breakerTransport) send(x *exchange, req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(req)
 	key := backendKey(req.URL)
-	if err != nil && exchangeFrom(req.Context()).clientFailed(req.Context()) {
+	if err != nil && x.clientFailed(req.Context()) {
 		t.br.Abandon(key)
 		return resp, err
 	}
